@@ -569,7 +569,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="nobiTrader",
-    version="2.5.10",
+    version="2.6.0",
     lifespan=lifespan,
 )
 
