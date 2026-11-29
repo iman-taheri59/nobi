@@ -35,7 +35,8 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
   records[3]=full('SERVERIRT',40,{vetoes:['risk-a']});records[4]=full('FRESHFLAGIRT',80);records[5]=full('UNKNOWNVETOIRT',50,{vetoes:null});
   set(records);await fx.updateFaPreview();eq(requests,0,'reuse full scan, do not re-fetch top six');eq(fx.faView.rows.length,39);eq(d.querySelectorAll('#faList [data-fa-symbol]').length,15);
   const expected=(72+60+40+80+50+33*60)/38;
-  eq(d.getElementById('faAvg').textContent,'60.1','exclude unmapped neutral default');ok(Math.abs(parseFloat(d.getElementById('faAvgBar').style.width)-expected)<.000001);ok(Math.abs(Number(d.getElementById('faAvgBar').dataset.w)-expected)<.000001);
+  eq(d.getElementById('faAvg').textContent,'60.1','exclude unmapped neutral default');// jsdom>=31 serializes CSS percentages at ~6 significant digits; dataset.w keeps full precision
+  ok(Math.abs(parseFloat(d.getElementById('faAvgBar').style.width)-expected)<.001);ok(Math.abs(Number(d.getElementById('faAvgBar').dataset.w)-expected)<.000001);
   eq(d.getElementById('faVetoes').textContent,'2 / 38','symbols, not reasons; one missing veto array unknown');ok(d.getElementById('faVetoSub').textContent.includes('3'));ok(d.getElementById('faVetoSub').textContent.includes('1'));
   eq(fx.faView.rows[0].state,'static');eq(fx.faView.rows[1].state,'unmapped');eq(fx.faView.rows[2].state,'cached');eq(fx.faView.rows[4].state,'server');eq(fx.faView.rows[4].cached,false,'fresh flag alone is not cached or verified receipt');
   ok(d.getElementById('faCoverageNote').textContent.includes(lang==='fa'?'تأیید نشده':'unverified'));ok(d.getElementById('faList').textContent.includes(lang==='fa'?'دریافت اختصاصی تأیید نشده':'provider receipt unverified'));ok(d.getElementById('faList').textContent.includes(lang==='fa'?'نه دادهٔ امروز':'not today'));
