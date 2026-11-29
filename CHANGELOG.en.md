@@ -2,6 +2,14 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 2.5.10
+
+_This release only bumps the Python runtime dependencies and the dev toolchain — no change to the trading logic, scoring, gates, universe or the UI._
+
+- **Two latent test bugs, surfaced by jsdom 31 (PR #93):** jsdom moved from 30.1.3 to 31.0.1 (dev-only). jsdom 31's selector engine implements the descendant combinator correctly and serializes CSS percentages at limited precision — together those broke two tests that had stayed green on jsdom ≤30. No app change was needed: the filtered-row metric selector in `scripts/test_queue_filtered.cjs` moved from `.grid > div .num` (which matched every `.num` under the page-level grid's direct-child glass card too) to `.grid > div > .num` (direct children only, i.e. the metric cells), and in `scripts/test_review_phase6.cjs` the JS-read `style.width` tolerance widened to 1e-3 (CSS round-trips at ~6 significant digits); `dataset.w` is still asserted at 1e-6. Both were verified locally on Node 24 + jsdom 31 and in CI (the full js test chain).
+- **Python runtime dependencies:** pydantic 2.14.2→2.14.3, pandas 3.1.0→3.1.1, pyarrow 26.0.0→26.0.1, websockets 17.3→17.4 (#61, #63, #65, #66), and ruff 0.17.3→0.17.6 (dev, #67 — dependabot rebased it onto 0.17.6 before merge).
+- **Deploy note:** `server/requirements.txt` changed, so the box must actually deploy this release to install the new dependencies — pushing the tag alone is not enough.
+
 ## 2.5.9
 
 _This release only updates deployment and reporting tooling — no change to the trading logic, scoring, gates, universe or the UI._
