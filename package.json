@@ -9,7 +9,7 @@
     "lint:dashboard": "node scripts/lint_dashboard.mjs",
     "test:js": "node scripts/js_broker_test.js",
     "test:intrabar": "node scripts/js_engine_parity.js",
-    "build": "python scripts/build_coin_icons.py && npm run css && python scripts/build_standalone.py",
+    "build": "python scripts/build_coin_icons.py && npm run css",
     "test:display": "node scripts/test_display.cjs",
     "test:icons": "node scripts/test_coin_icons.cjs",
     "test:adaptive-card": "node scripts/test_adaptive_card.cjs",
@@ -19,6 +19,10 @@
     "test:price-alerts": "node scripts/test_price_alerts_ui.cjs",
     "test:signal-detail": "node scripts/test_signal_detail.cjs",
     "test:signal-card": "node scripts/test_signal_card.cjs",
+    "test:live-candles": "node scripts/test_live_candles.cjs",
+    "test:page-refresh": "node scripts/test_page_refresh.cjs",
+    "test:perf-window": "node scripts/test_perf_window.cjs",
+    "test:orders-timeline": "node scripts/test_orders_timeline.cjs",
     "test:queue": "node scripts/test_approval_queue.cjs && node scripts/test_queue_deadline.cjs && node scripts/test_queue_stale_plan.cjs && node scripts/test_queue_execution.cjs && node scripts/test_queue_filtered.cjs",
     "test:review-phase1": "node scripts/test_review_phase1.cjs",
     "test:review-phase2": "node scripts/test_review_phase2.cjs",
@@ -40,8 +44,8 @@
     "@eslint/js": "^10.0.1",
     "@tailwindcss/cli": "^4.3.3",
     "eslint": "^10.14.0",
-    "jsdom": "^30.1.3",
+    "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.3"
   },
-  "version": "2.5.2"
+  "version": "2.5.9"
 }
