@@ -34,12 +34,29 @@ jobs:
           fetch-depth: 0
 
       - name: Tag must point at main
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "${{ inputs.tag }}" origin/main; then
             echo "::error::${{ inputs.tag }} is not on main"; exit 1
           fi
-          test "$(cat VERSION)" = "${GITHUB_REF_NAME#v}" || true
+          # `|| true` made this line decorative: a tag that did not match the
+          # VERSION file deployed happily and the release notes then described
+          # a version the service was not running. The workflow waits for
+          # production, so a mismatch must stop the deploy, not be swallowed.
+          # `GITHUB_REF_NAME` was the wrong variable: a workflow_dispatch run
+          # has no tag to name, so it held the *branch* ("main") and the check
+          # compared 2.5.8 with main and failed — every manual deploy died here
+          # before SSH, including the 2.5.8 one on 14 Nov, which reported
+          # "VERSION says 2.5.8 but the tag is main". The tag is an input, not
+          # the ref this workflow was triggered on.
+          want="${TAG#v}"
+          have="$(cat VERSION)"
+          if [ "$have" != "$want" ]; then
+            echo "::error::VERSION says $have but the tag is $want"
+            exit 1
+          fi
           echo "deploying $(git rev-parse --short HEAD) ($(cat VERSION))"
 
       - name: SSH setup
@@ -54,18 +71,205 @@ jobs:
           printf '%s\n' "$KH"  > ~/.ssh/known_hosts  && chmod 644 ~/.ssh/known_hosts
           printf 'Host prod\n  HostName %s\n  User deploy\n  IdentityFile ~/.ssh/id_ed25519\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 15\n' "${{ secrets.DEPLOY_HOST }}" > ~/.ssh/config
 
+      - name: Remember the commit this deploy validated
+        # The post-deploy proof compares the box against this number, not against
+        # a version string alone. `workflow_dispatch` checks out the *tag*, so
+        # HEAD here is the commit the tag names.
+        id: tag
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Reachability and current version
         run: |
           ssh prod 'hostname; cat /opt/nobi/VERSION; systemctl is-active nobi'
 
       - name: Dry run
         if: ${{ inputs.dry_run }}
-        run: ssh prod 'sudo -n bash /opt/nobi/scripts/update_arvan.sh --check'
+        # The update's rehearsal, with --check instead of --yes, so it dies
+        # exactly where the update would — before touching anything.
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          # `env:` sets TAG for this *runner* step; ssh starts a fresh environment
+          # on the box, so the value travels as text — expanded here, quoted for
+          # the remote shell, and read there as `$1`. Reading `$TAG` inside the
+          # heredoc is what made 2.5.8's deploy die with `TAG: unbound variable`.
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::not a release tag: $TAG"; exit 1 ;;
+          esac
+          # ------------------------------------------------------------------ #
+          # What runs on the box, and with whose privilege
+          # ------------------------------------------------------------------ #
+          # `update_arvan.sh` demands uid 0 (it says so itself). The GitHub
+          # runner reaches the box as `deploy`, which is deliberately NOT root;
+          # the one thing `deploy` may do as root is run this one script, and
+          # only in the two shapes below, via `deploy/nobi-deploy.sudoers`
+          # (installed on the box once, root-side — see that file).
+          #
+          # That is also why this run's copy of the script is NOT executed:
+          # a deploy account that can stage a file and then have root run it
+          # is a root install path, which is exactly what 17 Nov's
+          # "sudo: a password is required" refused. So the probe below reads
+          # the SYSTEM script, and the flags sent are the ones that script
+          # accepts. If the system script is too old to know --ref, the run
+          # installs origin/main and the post-deploy commit check fails the
+          # run — by design, loudly, instead of silently installing a commit
+          # nobody validated.
+          BOX_SCRIPT=/opt/nobi/scripts/update_arvan.sh
+          caps="$(ssh prod "bash -s -- $BOX_SCRIPT" <<'PROBE'
+          set -eu
+          installed="$1"
+          if body="$(cat "$installed" 2>/dev/null)" && [ -n "$body" ]; then
+            echo "reading $installed as $(id -un)" >&2
+          else
+            echo "::warning::cannot read $installed; every flag is treated as missing" >&2
+            body=""
+          fi
+          for arm in ref accept-unit-change keep-local-edits; do
+            if printf '%s' "$body" | grep -q -- "--$arm)"; then
+              echo "has $arm"
+            else
+              echo "missing $arm"
+            fi
+          done
+          PROBE
+          )"
+          # Parse with `case`, not `grep -q` in a pipe: under `pipefail` SIGPIPE
+          # turns a match into 141 and a "yes" into a "no".
+          CAP_REF=no; CAP_UNIT=no; CAP_KEEP=no
+          while IFS= read -r line; do
+            case "$line" in
+              "has ref") CAP_REF=yes ;;
+              "has accept-unit-change") CAP_UNIT=yes ;;
+              "has keep-local-edits") CAP_KEEP=yes ;;
+            esac
+          done <<CAPS
+          $caps
+          CAPS
+          echo "script under test: $BOX_SCRIPT"
+          echo "flags it accepts: ref=$CAP_REF accept-unit-change=$CAP_UNIT keep-local-edits=$CAP_KEEP"
+          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP" <<'REMOTE'
+          set -eu
+          tag="$1"; cap_ref="$2"; cap_unit="$3"; cap_keep="$4"
+          script=/opt/nobi/scripts/update_arvan.sh
+          flags="--check"
+          # No flag reaches the command line that the parser did not admit to.
+          # The order is fixed: keep-local-edits, ref, accept-unit-change.
+          if [ "$cap_keep" = yes ]; then
+            flags="$flags --keep-local-edits"
+          else
+            echo "::warning::the script has no --keep-local-edits; a dirty checkout will stop this run"
+          fi
+          if [ "$cap_ref" = yes ]; then
+            flags="$flags --ref $tag"
+          else
+            echo "::warning::the script has no --ref; this run installs origin/main and the commit check has to catch it"
+          fi
+          if [ "$cap_unit" = yes ]; then
+            flags="$flags --accept-unit-change"
+          else
+            echo "::warning::the script has no --accept-unit-change; a unit change will not be installed"
+          fi
+          echo "running: $(basename "$script") $flags"
+          # As root, via the one sudoers rule that covers this script — the
+          # rule pins the command path and the leading flags, so the
+          # destructive reset/force paths are not reachable from here.
+          sudo -n "$script" $flags
+          REMOTE
 
       - name: Update
         if: ${{ !inputs.dry_run }}
-        run: ssh prod 'sudo -n bash /opt/nobi/scripts/update_arvan.sh --yes --backup --verify'
-
+        # A push never deploys; this step is the one a human approved.
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          # `env:` sets TAG for this *runner* step; ssh starts a fresh environment
+          # on the box, so the value travels as text — expanded here, quoted for
+          # the remote shell, and read there as `$1`. Reading `$TAG` inside the
+          # heredoc is what made 2.5.8's deploy die with `TAG: unbound variable`.
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::not a release tag: $TAG"; exit 1 ;;
+          esac
+          # ------------------------------------------------------------------ #
+          # What runs on the box, and with whose privilege
+          # ------------------------------------------------------------------ #
+          # `update_arvan.sh` demands uid 0 (it says so itself). The GitHub
+          # runner reaches the box as `deploy`, which is deliberately NOT root;
+          # the one thing `deploy` may do as root is run this one script, and
+          # only in the two shapes below, via `deploy/nobi-deploy.sudoers`
+          # (installed on the box once, root-side — see that file).
+          #
+          # That is also why this run's copy of the script is NOT executed:
+          # a deploy account that can stage a file and then have root run it
+          # is a root install path, which is exactly what 17 Nov's
+          # "sudo: a password is required" refused. So the probe below reads
+          # the SYSTEM script, and the flags sent are the ones that script
+          # accepts. If the system script is too old to know --ref, the run
+          # installs origin/main and the post-deploy commit check fails the
+          # run — by design, loudly, instead of silently installing a commit
+          # nobody validated.
+          BOX_SCRIPT=/opt/nobi/scripts/update_arvan.sh
+          caps="$(ssh prod "bash -s -- $BOX_SCRIPT" <<'PROBE'
+          set -eu
+          installed="$1"
+          if body="$(cat "$installed" 2>/dev/null)" && [ -n "$body" ]; then
+            echo "reading $installed as $(id -un)" >&2
+          else
+            echo "::warning::cannot read $installed; every flag is treated as missing" >&2
+            body=""
+          fi
+          for arm in ref accept-unit-change keep-local-edits; do
+            if printf '%s' "$body" | grep -q -- "--$arm)"; then
+              echo "has $arm"
+            else
+              echo "missing $arm"
+            fi
+          done
+          PROBE
+          )"
+          # Parse with `case`, not `grep -q` in a pipe: under `pipefail` SIGPIPE
+          # turns a match into 141 and a "yes" into a "no".
+          CAP_REF=no; CAP_UNIT=no; CAP_KEEP=no
+          while IFS= read -r line; do
+            case "$line" in
+              "has ref") CAP_REF=yes ;;
+              "has accept-unit-change") CAP_UNIT=yes ;;
+              "has keep-local-edits") CAP_KEEP=yes ;;
+            esac
+          done <<CAPS
+          $caps
+          CAPS
+          echo "script under test: $BOX_SCRIPT"
+          echo "flags it accepts: ref=$CAP_REF accept-unit-change=$CAP_UNIT keep-local-edits=$CAP_KEEP"
+          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP" <<'REMOTE'
+          set -eu
+          tag="$1"; cap_ref="$2"; cap_unit="$3"; cap_keep="$4"
+          script=/opt/nobi/scripts/update_arvan.sh
+          flags="--yes --backup --verify"
+          # No flag reaches the command line that the parser did not admit to.
+          # The order is fixed: keep-local-edits, ref, accept-unit-change.
+          if [ "$cap_keep" = yes ]; then
+            flags="$flags --keep-local-edits"
+          else
+            echo "::warning::the script has no --keep-local-edits; a dirty checkout will stop this run"
+          fi
+          if [ "$cap_ref" = yes ]; then
+            flags="$flags --ref $tag"
+          else
+            echo "::warning::the script has no --ref; this run installs origin/main and the commit check has to catch it"
+          fi
+          if [ "$cap_unit" = yes ]; then
+            flags="$flags --accept-unit-change"
+          else
+            echo "::warning::the script has no --accept-unit-change; a unit change will not be installed"
+          fi
+          echo "running: $(basename "$script") $flags"
+          # As root, via the one sudoers rule that covers this script — the
+          # rule pins the command path and the leading flags, so the
+          # destructive reset/force paths are not reachable from here.
+          sudo -n "$script" $flags
+          REMOTE
       - name: Post-deploy proof
         # Runs even when --verify went red (9 Nov: a probe-only 403 hid the fact
         # that the update had completed and the new version was serving).
@@ -77,3 +281,22 @@ jobs:
           want="${{ inputs.tag }}".lstrip("v")
           sys.exit(0 if h["version"]==want and h["ok"] else 1)'
           ssh prod 'systemctl show nobi -p ActiveEnterTimestamp -p NRestarts'
+
+      - name: The checkout is the commit this run validated
+        # The version string alone cannot tell a tagged commit from a merge that
+        # happens to carry the same VERSION. When the old-script fallback above
+        # ran, this is the only thing standing between "validated v2.5.8" and
+        # "installed whatever main was at that second".
+        if: ${{ !inputs.dry_run && !cancelled() }}
+        run: |
+          head="$(ssh prod 'git -C /opt/nobi rev-parse HEAD 2>/dev/null || true')"
+          want="${{ steps.tag.outputs.sha }}"
+          if [ -z "$head" ]; then
+            echo "::warning::could not read the checkout's commit on the box (ownership-safe git unavailable);"
+            echo "the version assertion in the previous step is the only proof this run has"
+          elif [ "$head" != "$want" ]; then
+            echo "::error::/opt/nobi is at $head but this run validated $want"
+            exit 1
+          else
+            echo "/opt/nobi is at $head, the commit ${{ inputs.tag }} names"
+          fi

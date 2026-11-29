@@ -17,7 +17,7 @@ const bars=(px,n=30)=>Array.from({length:n},(_,i)=>({t:nowS-900*(n-i),o:px,h:px*
 const row=(symbol,extra={})=>({symbol,score:74,composite:73,composite_basis:'ta+liq',direction:'LONG',regime:'TREND',liquidity_score:70,fa_score:null,fa:null,
   lastClose:1000,risk:{atr:20,stopDistance:40,stopPct:4},components:{trend:78,momentum:64,volume:52,structure:70},diagnostics:{rsi:61.2,adx:31.4,pctB:0.83,hist:0.001},...extra});
 (async()=>{
-for(const file of ['index.html','nobitex-mobile.html'])for(const lang of ['fa','en']){
+for(const file of ['index.html'])for(const lang of ['fa','en']){
  const html=fs.readFileSync(file,'utf8').replace(/<script id="nbx-inline-nbx-app-js">[\s\S]*?<\/script>/,'');
  const errors=[],vc=new VirtualConsole();vc.on('jsdomError',e=>errors.push(e.message));
  const dom=new JSDOM(html,{url:'https://dashboard.test/',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole:vc,
@@ -47,7 +47,11 @@ for(const file of ['index.html','nobitex-mobile.html'])for(const lang of ['fa','
   ok(lv[2].includes('1,048') && /\+4\.8[%٪]/.test(lv[2]),'TP1 = px + 1.2×dist: '+lv[2]);
   ok(lv[3].includes('1,080') && /\+8\.0[%٪]/.test(lv[3]),'TP2 = px + 2.0×dist: '+lv[3]);
   ok(btc.querySelector('.sig-ladder'),'ladder drawn when stop and price are known');
-  ok(btc.querySelector('[data-sig-fresh]').textContent.includes('15'),'per-symbol freshness from the cached last candle');
+  // 2.5.6 — age counts from the bar's close: the newest closed 15m bar (stamped
+  // now−900) finished just now, so it is "closed under 2 min ago", not "15 min ago".
+  {const f=btc.querySelector('[data-sig-fresh]').textContent;
+   ok(/بسته‌شده کمتر|closed under 2/.test(f),'freshness is measured from the bar close: '+f);
+   ok(/\d{2}:\d{2}|[۰-۹]{2}:[۰-۹]{2}/.test(f),'the bar clock time is printed: '+f);}
   // Evidence is present for tests/screen readers but hidden until asked for.
   const ev=btc.querySelector('[data-sig-evidence]');ok(ev.hasAttribute('hidden'));
   ok(ev.querySelector('[data-signal-gate]').textContent.includes('5,400'));
@@ -103,5 +107,5 @@ for(const file of ['index.html','nobitex-mobile.html'])for(const lang of ['fa','
   ok(!errors.some(x=>/Uncaught|ReferenceError|SyntaxError/.test(x)),errors.join('\n'));
  }finally{dom.window.close();}
 }
-console.log(`Signal card: ${checks} checks PASS (canonical/mobile × FA/EN)`);
+console.log(`Signal card: ${checks} checks PASS (canonical index.html × FA/EN)`);
 })().catch(e=>{console.error(e);process.exit(1);});

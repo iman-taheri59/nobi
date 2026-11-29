@@ -78,7 +78,14 @@
      library cannot load (no CDN, sandboxed preview, phone in airplane mode).
      Icons are the complete inline set below (OFFLINE_ICONS, lucide path data,
      ISC) — no icon script is loaded from a CDN; a test keeps the set complete. -->
-<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" onerror="window.__lwcCdnFailed=true"></script>
+<!-- The chart library is served from this host (assets/js/, vendored v4.2.0,
+     Apache-2.0, same bytes as the npm tarball). It used to be fetched from
+     unpkg on the critical path: a blocked or slow CDN stalled first paint
+     before any local script ran, and on a network where unpkg is filtered the
+     dashboard silently fell back to a line-drawing shim. A same-origin request
+     has neither failure mode, and it is one fewer third party that can see who
+     is looking at the dashboard. -->
+<script src="assets/js/lightweight-charts.standalone.production.js" onerror="window.__lwcCdnFailed=true"></script>
 <link rel="stylesheet" href="assets/css/base.css">
 <link rel="stylesheet" href="assets/css/components.css">
 <link rel="stylesheet" href="assets/css/dashboard.css">
@@ -295,7 +302,7 @@
       </button>
     </div>
     <span class="hidden 2xl:inline-flex chip shrink-0"><span class="dot bg-emerald-400"></span> <span data-i18n="hdr.kill"></span></span>
-    <span id="buildChip" class="hidden lg:inline-flex chip num text-violet-300 border-violet-400/30 shrink-0" title="نسخه واقعی از /api/health">v2.5.2 · core</span>
+    <span id="buildChip" class="hidden lg:inline-flex chip num text-violet-300 border-violet-400/30 shrink-0" title="نسخه واقعی از /api/health">v2.5.9 · core</span>
     <div class="ms-auto flex items-center gap-1.5 shrink-0">
       <span class="hidden xl:inline-flex chip num" id="clock">--:--:--</span>
       <span id="apiChip" class="hidden 2xl:inline-flex chip num text-zinc-400 border-white/10" title=""><i data-lucide="wifi-off" class="w-3.5 h-3.5"></i> <span>API: —</span></span>
@@ -735,6 +742,10 @@
             <option value="live" data-i18n="perf.originLive"></option>
             <option value="backfill" data-i18n="perf.originBackfill"></option>
           </select>
+          <select id="perfWindowSel" class="text-[10px] sm:text-[11px] bg-white/5 text-zinc-300 border border-white/10 rounded-lg px-2 py-1.5" data-i18n-title="perf.windowHelp">
+            <option value="all" data-i18n="perf.windowAll"></option>
+            <option value="holdout" data-i18n="perf.windowHoldout"></option>
+          </select>
           <button id="perfBackfill" type="button" class="text-[10px] sm:text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-violet-400/15 text-violet-200 border border-violet-300/30" data-i18n="perf.backfill"></button>
           <button id="perfExportCsv" type="button" class="text-[10px] sm:text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-white/5 text-zinc-300 border border-white/10" data-i18n="perf.exportCsv"></button>
           <button id="perfExportJson" type="button" class="text-[10px] sm:text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-white/5 text-zinc-300 border border-white/10" data-i18n="perf.exportJson"></button>
@@ -819,9 +830,10 @@
         </div>
       </div>
 
-      <!-- Attribution + recent signals table -->
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 sm:gap-4">
-        <div class="glass p-4 sm:p-5">
+      <!-- Attribution + recent signals table: stack at every viewport so the
+           wide signal cut (and its chart detail) gets the full content width. -->
+      <div id="perfAttributionGrid" class="grid grid-cols-1 gap-3 sm:gap-4">
+        <div id="perfFamilyCard" class="glass p-4 sm:p-5">
           <div class="font-bold text-[13px] sm:text-sm mb-3" data-i18n="perf.faml"></div>
           <div class="overflow-x-auto">
             <table class="w-full min-w-[280px]">
@@ -831,14 +843,15 @@
             <p data-i18n="perf.familyLimit" class="text-[10px] text-zinc-500 mt-2 leading-5"></p>
           </div>
         </div>
-        <div class="glass p-4 sm:p-5 lg:col-span-2">
+        <div id="perfSignalSliceCard" class="glass p-4 sm:p-5">
           <div class="font-bold text-[13px] sm:text-sm mb-1" data-i18n="perf.table"></div>
-          <p class="text-[10px] text-zinc-500 leading-5 mb-3" data-i18n="perf.ocLegend"></p>
+          <p class="text-[10px] text-zinc-500 leading-5 mb-1" data-i18n="perf.ocLegend"></p>
+          <div id="perfDotLegend" class="mb-3"></div>
           <div class="table-scroll">
-            <table class="w-full min-w-[960px]">
+            <table class="w-full min-w-[1040px]">
               <thead><tr>
                 <th data-i18n="col.time"></th><th data-i18n="col.symbol"></th><th data-i18n="perf.dir"></th>
-                <th data-i18n="perf.score"></th><th data-i18n="perf.rank"></th>
+                <th data-i18n="perf.entryCol"></th><th data-i18n="perf.score"></th><th data-i18n="perf.rank"></th>
                 <th data-i18n="perf.h1"></th><th data-i18n="perf.h2"></th><th data-i18n="perf.h3"></th>
                 <th data-i18n="perf.r1"></th><th data-i18n="perf.r"></th><th data-i18n="perf.status"></th>
               </tr></thead>
@@ -1662,7 +1675,7 @@ const T = {
     'perf.sub1':'از میان {n} نتیجهٔ H2 برای LONG غیر VOID','perf.sub2':'میانگین R به‌ازای سیگنال','perf.sub3':'ΣR+ / |ΣR−| · H2','perf.sub4':'میانگین Spearman درون‌نمادی؛ ≥۱۵ نمونه/نماد','perf.sub5':'در بازه انتخابی','perf.sub6':'درصد LONG معتبر با نتیجهٔ H2',
     'perf.cal':'منحنی درستی‌سنجی','perf.calSub':"محور افقی: امتیاز مرکب ۰ تا ۱۰۰؛ عمودی: سهم نتایج مثبت H2 از ۰ تا ۱۰۰٪",
     'perf.horizon':'نتیجه به‌ازای افق پایش','perf.faml':"گروه‌بندی توصیفی خانوادهٔ غالب",'perf.family':'خانواده','perf.avgR':'میانگین R','perf.share':'سهم',
-    'perf.table':'برش سیگنال‌ها؛ حل‌شده‌ها اول','perf.dir':'جهت','perf.score':'امتیاز','perf.rank':'رتبه','perf.h1':'H1 (+۱ ساعت)','perf.h2':'H2 (+۱ روز)','perf.h3':'H3 (+۷ روز)','perf.r1':'R مدل H1','perf.r':'R مدل H2','perf.ocLegend':'نتیجهٔ هر افق: هدف ۲ · هدف ۱ سپس سربه‌سر · هدف ۱ سپس پایان مهلت · پایان مهلت (R در پایان) · حد ضرر · مبهم (استاپ و هدف در یک کندل؛ محافظه‌کارانه = استاپ). R مدل OHLC ناخالص است.','perf.status':'وضعیت',
+    'perf.table':'برش سیگنال‌ها؛ حل‌شده‌ها اول','perf.entryCol':'قیمت ورود','perf.pathLegend':'خط سفید = قیمت ورود (قیمت پایانی کندل سیگنال)؛ خط‌چین عمودی = کندل ورود؛ نقطهٔ انتهای مسیر = خروج افق H2 (۲۴ ساعته) در مدل OHLC. مسیر ناخالص است؛ کارمزد در R مدل نیست.','perf.dir':'جهت','perf.score':'امتیاز','perf.rank':'رتبه','perf.h1':'H1 (+۱ ساعت)','perf.h2':'H2 (+۱ روز)','perf.h3':'H3 (+۷ روز)','perf.r1':'R مدل H1','perf.r':'R مدل H2','perf.ocLegend':'نتیجهٔ هر افق: هدف ۲ · هدف ۱ سپس سربه‌سر · هدف ۱ سپس پایان مهلت · پایان مهلت (R در پایان) · حد ضرر · مبهم (استاپ و هدف در یک کندل؛ محافظه‌کارانه = استاپ). R مدل OHLC ناخالص است.','perf.status':'وضعیت',
     'perf.stResolved':'نتیجه‌رسیده','perf.stInP':'در جریان','perf.stPend':'در انتظار','perf.stVoid':'ابطال',
     'perf.noCal':'داده‌ی کافی برای منحنی درستی‌سنجی نیست','perf.noCalSub':'پس از رسیدن افق H2 سیگنال‌ها پر می‌شود',
     'perf.empty':"در این فیلتر ردیفی پیدا نشد",'perf.emptySub':"خطای دریافت با نبود ردیف متفاوت است؛ برای مشاهدهٔ گزارش نیازی به بازسازی تاریخچه نیست.",
@@ -1822,6 +1835,11 @@ const T = {
     "perf.idle":"گزارش هنوز خوانده نشده است.",
     "perf.ready":"گزارش خوانده شد؛ زمان تولید سرور",
     "perf.filter":"فیلتر ثبت",
+    "perf.windowAll":"همهٔ بازه",
+    "perf.windowHoldout":"فقط holdout (بعد از cutoff)",
+    "perf.windowHelp":"holdout: فقط سیگنال‌هایی که بعد از نقطهٔ منجمدشدهٔ ADR-0052 صادر شده‌اند — داده‌ای که هنگام تنظیم دیده نشده",
+    "perf.holdoutFrom":"holdout از",
+    "perf.holdoutNone":"holdout منجمد نشده؛ همهٔ بازه نشان داده می‌شود",
     "perf.allOrigins":"همهٔ ثبت‌ها",
     "perf.sourceLimit":"منبع، مربوط به کندلِ ثبت سیگنال است؛ منشأ مستقل کندلِ حل نتیجه در schema فعلی ذخیره نمی‌شود. synthetic پژوهشی است و شاهد سودآوری بازار نیست.",
     "perf.familyEmpty":"نمونهٔ LONG غیر VOID با نتیجهٔ H2 برای خانواده‌ها موجود نیست؛ این به معنی خالی‌بودن کل ژورنال نیست.",
@@ -1975,7 +1993,7 @@ const T = {
     'perf.sub1':'of {n} resolved non-VOID LONG H2 outcomes','perf.sub2':'average R per signal','perf.sub3':'ΣR+ / |ΣR−| · H2','perf.sub4':'mean per-symbol Spearman; ≥15 samples/symbol','perf.sub5':'in selected period','perf.sub6':'% eligible LONG with H2 outcomes',
     'perf.cal':'Calibration Curve','perf.calSub':"X: composite score 0–100; Y: fraction of positive H2 outcomes 0–100%",
     'perf.horizon':'Outcome by monitoring horizon','perf.faml':"Descriptive dominant-family groups",'perf.family':'Family','perf.avgR':'Avg R','perf.share':'Share',
-    'perf.table':'Signal slice; resolved first','perf.dir':'Direction','perf.score':'Score','perf.rank':'Rank','perf.h1':'H1 (+1 hour)','perf.h2':'H2 (+1 day)','perf.h3':'H3 (+7 days)','perf.r1':'H1 model R','perf.r':'H2 model R','perf.ocLegend':'Outcome per horizon: target 2 · target 1 then breakeven · target 1 then timeout · timeout (R at horizon end) · stop · ambiguous (stop and target inside one candle; resolved as stop). Model R is gross OHLC.','perf.status':'Status',
+    'perf.table':'Signal slice; resolved first','perf.entryCol':'Entry price','perf.pathLegend':'White line = entry price (close of the signal candle); vertical dashes = entry candle; the dot at the end of the path = the H2 (24h) exit in the OHLC model. The path is gross; fees are not in model R.','perf.dir':'Direction','perf.score':'Score','perf.rank':'Rank','perf.h1':'H1 (+1 hour)','perf.h2':'H2 (+1 day)','perf.h3':'H3 (+7 days)','perf.r1':'H1 model R','perf.r':'H2 model R','perf.ocLegend':'Outcome per horizon: target 2 · target 1 then breakeven · target 1 then timeout · timeout (R at horizon end) · stop · ambiguous (stop and target inside one candle; resolved as stop). Model R is gross OHLC.','perf.status':'Status',
     'perf.stResolved':'Resolved','perf.stInP':'In progress','perf.stPend':'Pending','perf.stVoid':'Void',
     'perf.noCal':'Not enough data for a calibration curve','perf.noCalSub':'Fills in as H2 horizons resolve',
     'perf.empty':"No rows for this filter",'perf.emptySub':"Read failure is different from no rows; viewing the report does not require a historical backfill.",
@@ -2135,6 +2153,11 @@ const T = {
     "perf.idle":"Report not read yet.",
     "perf.ready":"Report read; server generated at",
     "perf.filter":"Recording filter",
+    "perf.windowAll":"whole window",
+    "perf.windowHoldout":"holdout only (after cutoff)",
+    "perf.windowHelp":"holdout: only signals issued after the frozen ADR-0052 cutoff — data not seen while tuning",
+    "perf.holdoutFrom":"holdout from",
+    "perf.holdoutNone":"no holdout frozen; whole window shown",
     "perf.allOrigins":"all origins",
     "perf.sourceLimit":"Source describes candles at signal recording; separate outcome-resolution candle provenance is not stored in the current schema. Synthetic results are research, not evidence of market profitability.",
     "perf.familyEmpty":"No eligible non-VOID LONG H2 outcomes for family groups; this does not mean the whole journal is empty.",
@@ -2554,15 +2577,20 @@ document.querySelectorAll('.navbtn').forEach(btn=>{
     closeSide();
     animateBars(pg);
     if(btn.dataset.tab==='backtest' && !inited.bt){ inited.bt=true; requestAnimationFrame(()=>setTimeout(drawBt,30)); }
-    if(btn.dataset.tab==='performance' && !inited.perf){ inited.perf=true; requestAnimationFrame(()=>setTimeout(async()=>{ await loadPerf(); drawCal(); loadBenchmark(); },30)); }
-    if(btn.dataset.tab==='performance' && inited.perf){ requestAnimationFrame(()=>setTimeout(()=>{ if(!bmState) loadBenchmark(); },30)); }
+    const tabNow = Date.now();
+    if(btn.dataset.tab==='performance' && !inited.perf){ inited.perf=true; pageRefreshAt.performance=tabNow; requestAnimationFrame(()=>setTimeout(async()=>{ await loadPerf(); drawCal(); loadBenchmark(); },30)); }
+    else if(btn.dataset.tab==='performance' && inited.perf){ requestAnimationFrame(()=>setTimeout(()=>{ if(!bmState) loadBenchmark(); pageRefreshTick(false); },30)); }
+    if(btn.dataset.tab==='desk') pageRefreshAt.desk=tabNow;
     if(btn.dataset.tab==='desk'){ requestAnimationFrame(()=>setTimeout(()=>{ runBookAlloc(false); loadExecMode(true).then(()=>refreshQueue()); },60)); }
     if(btn.dataset.tab==='overview'){ requestAnimationFrame(()=>setTimeout(()=>{ loadMarketOverview(); },60)); }
+    if(btn.dataset.tab==='intelligence') pageRefreshAt.intelligence=tabNow;
     if(btn.dataset.tab==='intelligence'){ requestAnimationFrame(()=>setTimeout(loadSignalIntelligence,30)); }
     // The order log is read when the page is shown: a stale table is better
     // than none, but the first look after a trade must be current.
+    if(btn.dataset.tab==='orders') pageRefreshAt.orders=tabNow;
     if(btn.dataset.tab==='orders'){ requestAnimationFrame(()=>setTimeout(()=>{ loadOrders(); },30)); }
     if(btn.dataset.tab==='fa' && window.NBX_APP && NBX_APP.refreshFundamentals){ NBX_APP.refreshFundamentals(); }
+    if(btn.dataset.tab==='risk') pageRefreshAt.risk=tabNow;
     if(btn.dataset.tab==='risk'){ requestAnimationFrame(()=>setTimeout(()=>{ loadAudit(); fillRiskSizing(); },30)); }
     if(btn.dataset.tab==='settings'){ requestAnimationFrame(()=>setTimeout(()=>{ loadSettings(); },30)); }
     if(btn.dataset.tab==='errors'){
@@ -3210,6 +3238,38 @@ window.addEventListener('nbx:scan', ()=>{
   try{ if (typeof sgRenderFresh === 'function') sgRenderFresh(sgFreshNow()); }catch(e){}
   try{ if (typeof sgRenderGates === 'function') sgRenderGates(sgGateNow()); }catch(e){}
 });
+/* 2.5.3 — pages that fetched on open and never again. Each scan now refreshes
+ * the page the user is looking at, once its copy is older than `every`, and
+ * only when nobody is typing in it (a refresh that wipes a half-written review
+ * or a filter is worse than a stale table). Hidden tabs and hidden browser
+ * windows are never refreshed: every entry below is a server round trip. */
+const PAGE_REFRESH = {
+  performance:  { every: 120_000, run: () => { if (inited.perf) loadPerf(); } },
+  intelligence: { every: 120_000, run: () => { const d = byId('siDetail'); if (d && !d.classList.contains('hidden')) return false; loadSignalIntelligence(); } },
+  orders:       { every:  30_000, run: () => loadOrders() },
+  risk:         { every:  60_000, run: () => loadAudit() },
+  desk:         { every: 120_000, run: () => runBookAlloc(true) },
+};
+const pageRefreshAt = {};
+function activeTab(){ const b = document.querySelector('.navbtn.active'); return b ? b.dataset.tab : null; }
+function pageBusy(tab){
+  const pg = byId('page-' + tab), el = document.activeElement;
+  return !!(pg && el && pg.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+}
+function pageRefreshTick(force){
+  const tab = activeTab(), spec = PAGE_REFRESH[tab];
+  if (!spec || document.hidden) return false;
+  const pg = byId('page-' + tab);
+  if (!pg || pg.classList.contains('hidden')) return false;
+  if (!force && Date.now() - (pageRefreshAt[tab] || 0) < spec.every) return false;
+  if (pageBusy(tab)) return false;
+  let ran = true;
+  try { if (spec.run() === false) ran = false; } catch (e) { ran = false; }
+  if (ran) pageRefreshAt[tab] = Date.now();
+  return ran;
+}
+window.addEventListener('nbx:scan', () => { pageRefreshTick(false); });
+window.__pageRefresh = { tick: pageRefreshTick, at: pageRefreshAt, spec: PAGE_REFRESH };
 // Sizing is a server plan, not a second browser risk policy or FX guess.
 let rkSizingSeq=0, rkPlanSnapshot=null, rkSizeState='not-requested';
 function rkClear(){
@@ -3854,6 +3914,93 @@ function orderStateChip(state){
   const [c, fa] = map[state] || ['zinc', state];
   return `<span class="chip text-${c}-300"><span class="dot bg-${c}-400"></span>${escText(LANG==='fa'?fa:uiLabel(state))}</span>`;
 }
+/* --- Order row details: a readable event timeline instead of raw JSON ----
+ * Vocabulary is the broker's own (`OrderEvent.kind`, reject/close reasons from
+ * paper_trading.py). Anything the map does not know is printed verbatim in
+ * monospace — never hidden, never guessed. The raw payload stays reachable
+ * behind a nested "raw" toggle for audit. */
+const ORDER_EVENT_KINDS = {
+  submit:  ['indigo',  'ارسال سفارش',        'Order submitted'],
+  fill:    ['sky',     'پر شد (ورود)',        'Filled (entry)'],
+  tp1:     ['emerald', 'هدف ۱ — خروج بخشی',   'TP1 — partial exit'],
+  partial: ['amber',   'خروج بخشی',           'Partial exit'],
+  close:   ['zinc',    'بسته شد',             'Closed'],
+  reject:  ['red',     'رد شد',               'Rejected'],
+};
+const ORDER_REASONS = {
+  'sl-hit':        ['حد ضرر خورد',                         'stop-loss hit'],
+  'trail':         ['استاپ دنباله‌دار (بعد از هدف ۱)',     'trailing stop (after TP1)'],
+  'tp2-hit':       ['هدف ۲ خورد',                          'TP2 hit'],
+  'time-stop':     ['حد زمانی',                            'time stop'],
+  'halted':        ['معاملات متوقف است',                   'trading halted'],
+  'concurrent-cap':['سقف پوزیشن‌های هم‌زمان',              'concurrent-position cap'],
+  'single-asset-cap':['سقف سهم یک دارایی',                 'single-asset cap'],
+  'no-cash':       ['نقدینگی کافی نیست',                   'insufficient cash'],
+  'no-depth':      ['عمق دفتر کافی نیست',                  'not enough book depth'],
+  'no-fx-rate':    ['نرخ تبدیل در دسترس نیست',             'FX rate unavailable'],
+  'precision':     ['دقت/حداقل مقدار بازار',               'market precision / minimum'],
+  'revert-failed': ['برگشت ناموفق',                        'revert failed'],
+  'queue-proposal-already-used':['پیشنهاد صف قبلاً مصرف شده','queue proposal already used'],
+};
+const ORDER_META = {
+  record_kind: { 'entry':['ورود','entry'], 'rejected-attempt':['تلاش ردشده','rejected attempt'], 'retained-events-only':['فقط رویدادهای نگهداری‌شده','retained events only'] },
+  position_link: { 'clientOrderId':['پیوند با شناسهٔ سفارش','linked by clientOrderId'], 'unavailable':['بدون پیوند به پوزیشن','no position link'] },
+  pnl_usd_basis: { 'position-snapshot':['از وضعیت پوزیشن','from position snapshot'], 'retained-exit-events':['جمع رویدادهای خروج موجود','sum of retained exit events'] },
+};
+function orderReasonText(r){
+  if (r == null || r === '') return '';
+  const k = ORDER_REASONS[String(r)];
+  return k ? k[LANG==='fa'?0:1] : '';
+}
+function orderMetaText(group, v){
+  if (v == null) return '—';
+  const k = ORDER_META[group] && ORDER_META[group][String(v)];
+  return k ? escText(k[LANG==='fa'?0:1]) : `<code class="num">${escText(v)}</code>`;
+}
+function orderEventRow(ev, symbol){
+  if (!ev || typeof ev !== 'object') return '';
+  const [c, fa, en] = ORDER_EVENT_KINDS[ev.kind] || ['zinc', String(ev.kind ?? '?'), String(ev.kind ?? '?')];
+  const when = typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? new Date(ev.ts*1000).toLocaleString(dateLocale()) : null;
+  const qty = ev.qty != null && Number.isFinite(Number(ev.qty)) && Number(ev.qty) > 0 ? fmtQty(Number(ev.qty), symbol) : null;
+  const px  = ev.price != null && Number.isFinite(Number(ev.price)) && Number(ev.price) > 0 ? fmtMarketPrice(Number(ev.price), symbol) : null;
+  const fee = ev.fee_quote != null && Number.isFinite(Number(ev.fee_quote)) ? fmtMarketPrice(Number(ev.fee_quote), symbol) : null;
+  const pnl = ev.pnl_usd != null && Number.isFinite(Number(ev.pnl_usd)) ? Number(ev.pnl_usd) : null;
+  const known = orderReasonText(ev.reason);
+  const reason = ev.reason == null || ev.reason === '' ? '' :
+    `<span class="text-zinc-400">${known ? escText(known) : ''} <code class="num text-zinc-500">${escText(ev.reason)}</code></span>`;
+  const amount = qty || px ? `<span class="num">${qty || ''}${qty && px ? (LANG==='fa' ? ' در ' : ' @ ') : ''}${px || ''}</span>` : '';
+  const money = [fee != null ? `<span class="num text-zinc-500">${LANG==='fa'?'کارمزد':'fee'} ${fee}</span>` : '',
+                 pnl != null ? `<span class="num font-bold ${pnl>0?'text-emerald-300':pnl<0?'text-red-300':'text-zinc-400'}">PnL ${fmtMoney(pnl,'USD')}</span>` : ''].filter(Boolean).join(' · ');
+  return `<li class="flex gap-2 items-start py-1 border-b border-white/5 last:border-0">
+      <span class="dot bg-${c}-400 mt-1.5 shrink-0"></span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap gap-x-2 items-baseline"><span class="font-bold text-${c}-300">${escText(LANG==='fa'?fa:en)}</span>${when?`<span class="num text-zinc-500">${escText(when)}</span>`:''}</div>
+        <div class="flex flex-wrap gap-x-2 text-zinc-300">${amount}${money?` · ${money}`:''}</div>
+        ${reason?`<div>${reason}</div>`:''}
+      </div></li>`;
+}
+function orderDetailsHtml(o, stamp){
+  const events = Array.isArray(o.event_details) ? o.event_details : [];
+  const closeKnown = orderReasonText(o.close_reason);
+  const closeTxt = o.close_reason == null ? '—' : `${closeKnown ? escText(closeKnown)+' ' : ''}<code class="num text-zinc-500">${escText(o.close_reason)}</code>`;
+  const kv = (label, value) => `<div class="flex justify-between gap-3 py-0.5 border-b border-white/5"><span class="text-zinc-500">${label}</span><span class="text-end">${value}</span></div>`;
+  const fa = LANG==='fa';
+  return `<details class="mt-1 text-[10px]"><summary class="cursor-pointer">${fa?'جزئیات رویدادهای موجود':'Retained event details'}${events.length?` <span class="num text-zinc-500">(${fmtNum(events.length)})</span>`:''}</summary>
+    <div class="mt-1.5 min-w-[17rem] max-w-md">
+      ${kv(fa?'نوع رکورد':'Record kind', orderMetaText('record_kind', o.record_kind||'unknown'))}
+      ${kv(fa?'پیوند پوزیشن':'Position link', orderMetaText('position_link', o.position_link||'unknown'))}
+      ${kv(fa?'وضعیت پوزیشن مرتبط':'Related position state', `<span data-ord-pos-state>${o.position_state==null?'—':orderStateChip(o.position_state)}</span><span class="sr-only">${fa?'وضعیت پوزیشن مرتبط':'Related position state'}: ${escText(o.position_state??'—')}</span>`)}
+      ${kv(fa?'خروج‌های موجود':'Retained exits', `<span class="num">${fmtQty(o.retained_exit_qty,o.symbol)}</span>`)}
+      ${kv(fa?'باقی‌مانده طبق وضعیت مدل':'Remaining per model state', `<span class="num">${fmtQty(o.remaining_open,o.symbol)}</span>`)}
+      ${kv(fa?'بسته‌شدن':'Closed at', `<span class="num">${stamp(o.closed_at_iso)}</span> · ${closeTxt}`)}
+      ${kv(fa?'کارمزد ورود (واحد مظنه)':'Entry fee (quote units)', `<span class="num">${fmtMarketPrice(o.fee,o.symbol)}</span>`)}
+      ${kv(fa?'PnL ثبت‌شده':'Recorded PnL', `<span class="num font-bold ${o.pnl_usd>0?'text-emerald-300':o.pnl_usd<0?'text-red-300':''}">${fmtMoney(o.pnl_usd,'USD')}</span> · ${orderMetaText('pnl_usd_basis', o.pnl_usd_basis||'unknown')}`)}
+    </div>
+    <div class="mt-2 font-bold text-zinc-400">${fa?'رویدادها':'Events'}</div>
+    ${events.length ? `<ul class="mt-0.5 min-w-[17rem] max-w-md">${events.map(ev=>orderEventRow(ev,o.symbol)).join('')}</ul>` : `<div class="text-zinc-500">${fa?'رویدادی نگهداری نشده است.':'No retained events.'}</div>`}
+    <details class="mt-1.5"><summary class="cursor-pointer text-zinc-500">${fa?'دادهٔ خام':'Raw data'}</summary><pre dir="ltr" class="whitespace-pre-wrap text-start text-zinc-500 max-h-56 overflow-auto">${escText(JSON.stringify(events,null,2))}</pre></details>
+  </details>`;
+}
 function renderOrders(){
   const body=byId('ordBody');if(!body)return;
   const status=byId('ordersStatus');
@@ -3867,10 +4014,10 @@ function renderOrders(){
     const stamp=iso=>iso?escText(new Date(iso).toLocaleString(dateLocale())):'—';
     const id=o.clientOrderId?`<details><summary class="cursor-pointer">${escText(String(o.clientOrderId).slice(-8))}</summary><span class="break-all">${escText(o.clientOrderId)}</span></details>`:'—';
     const slip=o.adverse_slip_bps==null?'—':(o.adverse_slip_bps>=0?'+':'')+fmtNum(o.adverse_slip_bps,1)+'bp';
-    const details=`<details class="mt-1 text-[10px]"><summary class="cursor-pointer">${LANG==='fa'?'جزئیات رویدادهای موجود':'Retained event details'}</summary><div>${escText(o.record_kind||'unknown')} · ${escText(o.position_link||'unknown')}</div><div>${LANG==='fa'?'وضعیت پوزیشن مرتبط':'Related position state'}: ${escText(o.position_state??'—')}</div><div>${LANG==='fa'?'خروج‌های موجود':'Retained exits'}: ${fmtQty(o.retained_exit_qty,o.symbol)}</div><div>${LANG==='fa'?'باقی‌مانده طبق وضعیت مدل':'Remaining per model state'}: ${fmtQty(o.remaining_open,o.symbol)}</div><div>${LANG==='fa'?'بسته‌شدن':'Closed at'}: ${stamp(o.closed_at_iso)} · ${escText(o.close_reason??'—')}</div><div>${LANG==='fa'?'کارمزد ورود، واحد مظنه':'Entry fee, quote units'}: ${fmtMarketPrice(o.fee,o.symbol)}</div><div>${LANG==='fa'?'PnL ثبت‌شده؛ نه محاسبهٔ خالص کامل':'Recorded PnL; not reconstructed fee-net result'}: ${fmtMoney(o.pnl_usd,'USD')} · ${escText(o.pnl_usd_basis??'unknown')}</div><pre class="whitespace-pre-wrap">${escText(JSON.stringify(o.event_details||[],null,2))}</pre></details>`;
+    const details=orderDetailsHtml(o, stamp);
     const type=['market','limit'].includes(o.type)?uiLabel(o.type):'—';
     const filled=o.entry_filled===undefined?null:o.entry_filled;
-    return `<tr><td class="num text-[10px]">${id}</td><td>${window.coinIcon(o.symbol,20)}${escText(o.symbol)}</td><td>${o.side==='buy'?t('sg.long'):o.side==='sell'?(LANG==='fa'?'فروش':'Sell'):'—'}</td><td>${type}</td><td class="num">${fmtMarketPrice(o.price,o.symbol)}</td><td class="num">${fmtQty(o.requested,o.symbol)}</td><td class="num">${fmtQty(filled,o.symbol)}<div>${o.filled_pct==null?'—':PC(o.filled_pct,1,false)}</div></td><td class="num">${slip}</td><td>${orderStateChip(o.state)}${o.reason?`<div class="text-red-300">${escText(o.reason)}</div>`:''}${details}</td><td class="num">${stamp(o.opened_at_iso)}<div class="text-[9px]">${o.opened_at_basis==='position-opened-at'?(LANG==='fa'?'زمان بازشدن در مدل':'Model opened at'):(LANG==='fa'?'اولین رویداد موجود':'First retained event')}</div></td></tr>`;
+    return `<tr><td class="num text-[10px]">${id}</td><td>${window.coinIcon(o.symbol,20)}${escText(o.symbol)}</td><td>${o.side==='buy'?t('sg.long'):o.side==='sell'?(LANG==='fa'?'فروش':'Sell'):'—'}</td><td>${type}</td><td class="num">${fmtMarketPrice(o.price,o.symbol)}</td><td class="num">${fmtQty(o.requested,o.symbol)}</td><td class="num">${fmtQty(filled,o.symbol)}<div>${o.filled_pct==null?'—':PC(o.filled_pct,1,false)}</div></td><td class="num">${slip}</td><td>${orderStateChip(o.state)}${o.reason?`<div class="text-red-300">${orderReasonText(o.reason)?escText(orderReasonText(o.reason))+' ':''}<code class="num text-[10px]">${escText(o.reason)}</code></div>`:''}${details}</td><td class="num">${stamp(o.opened_at_iso)}<div class="text-[9px]">${o.opened_at_basis==='position-opened-at'?(LANG==='fa'?'زمان بازشدن در مدل':'Model opened at'):(LANG==='fa'?'اولین رویداد موجود':'First retained event')}</div></td></tr>`;
   }).join('');
 }
 async function loadOrders(){
@@ -3942,6 +4089,36 @@ const OUTCOME_KINDS = {
   stop:        { fa: 'حد ضرر',            en: 'Stop',            cls: 'text-red-300 border-red-300/40' },
   ambiguous:   { fa: 'مبهم',              en: 'Ambiguous',       cls: 'text-amber-300 border-amber-300/40' },
 };
+/* 2.5.5 — the exit dot on the price path uses the same vocabulary as the table
+ * chip. Kind is derived exactly like journal._outcome_view: stored exit_reason
+ * first, flags only for rows written before that column existed. */
+const OUTCOME_DOT = {
+  tp2: '#34d399', tp1_timeout: '#34d399', tp1_trail: '#38bdf8',
+  timeout: '#a1a1aa', stop: '#f87171', ambiguous: '#fbbf24',
+};
+function outcomeKindOf(x){
+  if (!x || typeof x !== 'object') return null;
+  if (typeof x.kind === 'string') return x.kind;
+  const tp1 = !!Number(x.hit_tp1), tp2 = !!Number(x.hit_tp2), sl = !!Number(x.hit_sl);
+  let reason = typeof x.exit_reason === 'string' ? x.exit_reason : null;
+  if (reason === null) reason = tp2 ? 'tp2' : (sl && tp1) ? 'trail' : sl ? 'stop' : 'timeout';
+  if (reason.startsWith('ambiguous')) return 'ambiguous';
+  if (reason === 'tp2') return 'tp2';
+  if (reason === 'trail') return 'tp1_trail';
+  if (reason === 'stop') return 'stop';
+  return tp1 ? 'tp1_timeout' : 'timeout';
+}
+function dotLegendHtml(extra){
+  const items = [
+    ['#34d399', LANG === 'fa' ? 'هدف ۲ یا هدف ۱ سپس پایان مهلت' : 'TP2, or TP1 then timeout'],
+    ['#38bdf8', LANG === 'fa' ? 'هدف ۱ سپس حد ضرر (سربه‌سر)' : 'TP1 then stop (breakeven)'],
+    ['#a1a1aa', LANG === 'fa' ? 'پایان مهلت بدون هدف' : 'timeout, no target'],
+    ['#f87171', LANG === 'fa' ? 'حد ضرر' : 'stop hit'],
+    ['#fbbf24', LANG === 'fa' ? 'مبهم (استاپ و هدف در یک کندل)' : 'ambiguous (stop and target in one candle)'],
+  ].map(([c, l]) => `<span class="inline-flex items-center gap-1 whitespace-nowrap"><span class="dot" style="background:${c}"></span>${escText(l)}</span>`).join('');
+  return `<div data-dot-legend class="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-zinc-400 leading-5">${
+    `<span class="text-zinc-500">${LANG === 'fa' ? 'نقطهٔ خروج افق H2:' : 'H2 exit dot:'}</span>`}${items}${extra || ''}</div>`;
+}
 function outcomeCell(v){
   if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.kind === 'string') {
     const k = OUTCOME_KINDS[v.kind];
@@ -3961,7 +4138,7 @@ function outcomeCell(v){
 const pNumber = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
 const pFmt = (v, dec=0) => pNumber(v) === null ? '—' : fmtNum(v,dec);
 let calData = [];
-let perfMeta = { origins:{}, generated:null, loading:false, state:'idle', seq:0, origin:'' };
+let perfMeta = { origins:{}, generated:null, loading:false, state:'idle', seq:0, origin:'', window:'all', holdout:null };
 function perfStateText(){
   return t(perfMeta.state==='loading'?'perf.loading':perfMeta.state==='standalone'?'perf.requiresServer':perfMeta.state==='error'?'perf.readError':'perf.idle');
 }
@@ -3977,16 +4154,24 @@ function validPerf(d){
     ['horizons','families','calibration','signals'].every(k=>Array.isArray(d[k])) &&
     ['horizons','families','signals'].every(k=>d[k].every(x=>x&&typeof x==='object'&&!Array.isArray(x)));
 }
+function perfWindowText(){
+  // Say what the numbers cover. A holdout the server could not apply (nothing
+  // frozen yet) must read as "whole window", never as a clean split.
+  const h=perfMeta.holdout;
+  if(perfMeta.window!=='holdout')return '';
+  if(!h||!h.applied)return ' · '+t('perf.holdoutNone');
+  return ' · '+t('perf.holdoutFrom')+' '+fmtWhen(h.cutoff_ts);
+}
 function renderPerf(){
   const ready=perfMeta.state==='ready';
   const status=byId('perfReadStatus');
   if(status) {
     status.dataset.state=perfMeta.state;
-    status.textContent=ready ? `${t('perf.ready')}: ${perfMeta.generated || '—'} · ${t('perf.filter')}: ${perfMeta.origin || t('perf.allOrigins')}` : perfStateText();
+    status.textContent=ready ? `${t('perf.ready')}: ${perfMeta.generated || '—'} · ${t('perf.filter')}: ${perfMeta.origin || t('perf.allOrigins')}${perfWindowText()}` : perfStateText();
   }
   const chip=byId('perfOrigin');
   if(chip){chip.textContent=ready?(perfMeta.origin || t('perf.allOrigins')):perfStateText();chip.className='chip text-[10px] text-zinc-400';}
-  const empty = key => `<tr><td colspan="11" class="text-[11px] text-zinc-500">${escText(ready?t(key):perfStateText())}</td></tr>`;
+  const empty = key => `<tr><td colspan="12" class="text-[11px] text-zinc-500">${escText(ready?t(key):perfStateText())}</td></tr>`;
   const k=perfKpi, pct=v=>pNumber(v)===null?'—':PC(v*100,1,false);
   // A read can succeed while no horizon has resolved yet: `k.hit` is null and a
   // bare "—" is exactly the blank panel the probe reports as a bug. Say why.
@@ -4002,11 +4187,12 @@ function renderPerf(){
   byId('pVoid').textContent=ready?pFmt(k.void):'—';
   byId('famBody').innerHTML=!ready||!famRows.length?empty('perf.familyEmpty'):famRows.map(f=>`<tr><td>${escText(famLabel(f.n,LANG))}</td><td class="num">${pFmt(f.r,2)}R</td><td class="num">${pFmt(f.share,1)}%</td></tr>`).join('');
   byId('hzCards').innerHTML=!ready?`<p class="text-[11px]">${escText(perfStateText())}</p>`:hzRows.map(h=>`<div class="rounded-xl p-3 border border-white/5" data-perf-horizon="${escText(h.k)}"><div class="font-bold">${escText(h.k)} · ${pct(h.hit)}</div><div class="num text-[11px]">${t('perf.avgR')}: ${pFmt(h.avgr,2)}R · n=${pFmt(h.n)}</div><div data-horizon-sources class="text-[10px] text-zinc-500">${escText(perfSources(h.sources,h.n))}</div>${h.n===0?`<p class="text-[10px]">${t('perf.horizonEmpty')}</p>`:''}</div>`).join('');
+  const dl=byId('perfDotLegend'); if(dl) dl.innerHTML=dotLegendHtml();
   byId('perfBody').innerHTML=!ready||!perfSignals.length?empty('perf.empty'):perfSignals.map(s=>{
     const long=s.dir==='long';
     const oc=v=>long?outcomeCell(v):`<span class="text-zinc-500" title="${t('perf.na')}">N/A</span>`;
     const id=Number.isInteger(s.id)&&s.id>0?s.id:'';
-    return `<tr data-sig="${id}" class="cursor-pointer"><td class="num">${escText(fmtWhen(s.ts))}</td><td class="font-bold">${window.coinIcon(s.sym,20)}${escText(s.sym)}</td><td>${dirTxt(s.dir)}</td><td class="num">${pFmt(s.score,1)}</td><td class="num">${pFmt(s.rank)}</td><td>${oc(s.o1&&typeof s.o1==='object'?s.o1:s.h1)}</td><td>${oc(s.o2&&typeof s.o2==='object'?s.o2:s.h2)}</td><td>${oc(s.o3&&typeof s.o3==='object'?s.o3:s.h3)}</td><td class="num">${long&&pNumber(s.r1)!==null?pFmt(s.r1,2)+'R':'—'}</td><td class="num">${long&&pNumber(s.r)!==null?pFmt(s.r,2)+'R':'—'}</td><td>${stBadge(s.st,s.void_reason)} <span class="text-[9px] text-zinc-500">${escText(s.source||'unknown')} / ${escText(s.origin||'unknown')}</span></td></tr>`;
+    return `<tr data-sig="${id}" class="cursor-pointer"><td class="num">${escText(fmtWhen(s.ts))}</td><td class="font-bold">${window.coinIcon(s.sym,20)}${escText(s.sym)}</td><td>${dirTxt(s.dir)}</td><td class="num" data-entry>${typeof s.entry==='number'&&isFinite(s.entry)&&s.entry>0?fmtPx(s.entry,s.sym):'—'}</td><td class="num">${pFmt(s.score,1)}</td><td class="num">${pFmt(s.rank)}</td><td>${oc(s.o1&&typeof s.o1==='object'?s.o1:s.h1)}</td><td>${oc(s.o2&&typeof s.o2==='object'?s.o2:s.h2)}</td><td>${oc(s.o3&&typeof s.o3==='object'?s.o3:s.h3)}</td><td class="num">${long&&pNumber(s.r1)!==null?pFmt(s.r1,2)+'R':'—'}</td><td class="num">${long&&pNumber(s.r)!==null?pFmt(s.r,2)+'R':'—'}</td><td>${stBadge(s.st,s.void_reason)} <span class="text-[9px] text-zinc-500">${escText(s.source||'unknown')} / ${escText(s.origin||'unknown')}</span></td></tr>`;
   }).join('');
   const warn=byId('perfWarn');
   if(warn){warn.classList.toggle('hidden',!ready);warn.textContent=ready?t('perf.sourceLimit'):'';}
@@ -4025,21 +4211,22 @@ function drawCal(){
 async function loadPerf(days){
   const seq=++perfMeta.seq, api=window.NBX&&NBX.core&&NBX.core.api;
   const origin=(byId('perfOriginSel')||{}).value||'';
+  const windowSel=(byId('perfWindowSel')||{}).value||'all';
   const btn=byId('perfRefresh');
-  perfMeta.loading=true;perfMeta.state='loading';perfMeta.origin=origin;perfMeta.generated=null;
+  perfMeta.loading=true;perfMeta.state='loading';perfMeta.origin=origin;perfMeta.window=windowSel;perfMeta.holdout=null;perfMeta.generated=null;
   famRows.length=0;hzRows.length=0;perfSignals.length=0;calData=[];
   for(const k of Object.keys(perfKpi))perfKpi[k]=null;
   renderPerf();drawCal();renderMsi(null);renderStage(null);
   if(btn){btn.disabled=true;btn.classList.add('opacity-50');}
   try{
     if(!api||typeof api.getJournalSummary!=='function')throw Error('unavailable');
-    const d=await api.getJournalSummary({days:days||90,limit:60,origin:origin||undefined});
+    const d=await api.getJournalSummary({days:days||90,limit:60,origin:origin||undefined,window:windowSel==='holdout'?'holdout':undefined});
     if(seq!==perfMeta.seq)return;
     if(d&&d.standalone){perfMeta.state='standalone';return;}
     if(!validPerf(d))throw Error('invalid summary');
     for(const k of Object.keys(perfKpi))perfKpi[k]=d.kpi[k];
     famRows.push(...d.families);hzRows.push(...d.horizons);perfSignals.push(...d.signals);calData=d.calibration;
-    perfMeta.generated=d.generated_at||null;perfMeta.vpfState=d.vpf_state;perfMeta.state='ready';
+    perfMeta.generated=d.generated_at||null;perfMeta.vpfState=d.vpf_state;perfMeta.holdout=d.holdout||null;perfMeta.state='ready';
     renderPerf();drawCal();renderMsi(d.msi);
     // Authenticated common adapter; read-only GET, never lifecycle/backfill/baseline.
     let st=null;
@@ -4262,6 +4449,8 @@ const _perfRefreshBtn = byId('perfRefresh');
 if (_perfRefreshBtn) _perfRefreshBtn.addEventListener('click', () => loadPerf());
 const _perfOriginSel = byId('perfOriginSel');
 if (_perfOriginSel) _perfOriginSel.addEventListener('change', () => loadPerf());
+const _perfWindowSel = byId('perfWindowSel');
+if (_perfWindowSel) _perfWindowSel.addEventListener('change', () => loadPerf());
 const _perfBackfillBtn = byId('perfBackfill');
 if (_perfBackfillBtn) _perfBackfillBtn.addEventListener('click', backfillPerf);
 /* ============ Signal detail: price path + TP/SL (ADR-0012) ============ */
@@ -4269,7 +4458,7 @@ const sigDetailCache = {};
 
 function fmtPx(v, sym){ return fmtMarketPrice(v, sym); }
 
-/* Inline SVG, no chart library: the panel must render in the standalone file
+/* Inline SVG, no chart library: the panel must render without an external chart library
    and in the jsdom smoke test, where CDN scripts never load. */
 function pricePathSvg(d){
   const bars = d.path || [];
@@ -4298,22 +4487,28 @@ function pricePathSvg(d){
   const exitIdx = (h2 && h2.exit_ts) ? bars.findIndex(b => b.t === Number(h2.exit_ts)) : -1;
 
   const levelLines = levels.map(l => `
-    <line x1="${padL}" y1="${y(l.v).toFixed(1)}" x2="${W - padR}" y2="${y(l.v).toFixed(1)}"
-          stroke="${l.c}" stroke-width="1" ${l.dash ? `stroke-dasharray="${l.dash}"` : ''} opacity=".85"/>
+    <line data-level="${l.k}" x1="${padL}" y1="${y(l.v).toFixed(1)}" x2="${W - padR}" y2="${y(l.v).toFixed(1)}"
+          stroke="${l.c}" stroke-width="${l.k === 'entry' ? 1.6 : 1}" ${l.dash ? `stroke-dasharray="${l.dash}"` : ''} opacity="${l.k === 'entry' ? 1 : .85}"/>
     <text x="${W - padR + 4}" y="${(y(l.v) + 3).toFixed(1)}" fill="${l.c}" font-size="9"
           font-family="ui-monospace,monospace">${uiLabel(l.k)}</text>
     <text x="${W - padR + 4}" y="${(y(l.v) + 12).toFixed(1)}" fill="${l.c}" font-size="8"
           opacity=".7" font-family="ui-monospace,monospace">${fmtPx(l.v, d.signal.symbol)}</text>`).join('');
 
+  const entryX = ei == null ? null : x(ei);
+  // Keep the entry-bar label inside the SVG viewBox; centering it at the first
+  // candle used to clip the first half of "entry" at the left edge.
+  const entryAnchor = entryX == null ? 'middle' : entryX < W / 2 ? 'start' : 'end';
+  const entryLabelX = entryX == null ? 0 : entryAnchor === 'start'
+    ? Math.min(W - padR - 4, entryX + 4) : Math.max(padL + 4, entryX - 4);
   const entryMark = ei == null ? '' : `
-    <line x1="${x(ei).toFixed(1)}" y1="${padT}" x2="${x(ei).toFixed(1)}" y2="${H - padB}"
+    <line x1="${entryX.toFixed(1)}" y1="${padT}" x2="${entryX.toFixed(1)}" y2="${H - padB}"
           stroke="#71717a" stroke-width="1" stroke-dasharray="2 3" opacity=".8"/>
-    <text x="${x(ei).toFixed(1)}" y="${H - 4}" fill="#71717a" font-size="8" text-anchor="middle"
+    <text data-entry-label="1" x="${entryLabelX.toFixed(1)}" y="${H - 4}" fill="#71717a" font-size="8" text-anchor="${entryAnchor}"
           font-family="ui-monospace,monospace">${LANG === 'fa' ? 'ورود' : 'entry'}</text>`;
 
   const exitMark = exitIdx < 0 ? '' : `
     <circle cx="${x(exitIdx).toFixed(1)}" cy="${y(bars[exitIdx].c).toFixed(1)}" r="3.5"
-            fill="${Number(h2.hit_tp1) ? '#34d399' : Number(h2.hit_sl) ? '#f87171' : '#a1a1aa'}"
+            data-kind="${escText(outcomeKindOf(h2) || '')}" fill="${OUTCOME_DOT[outcomeKindOf(h2)] || '#a1a1aa'}"
             stroke="#09090b" stroke-width="1.5"/>`;
 
   return `<svg viewBox="0 0 ${W} ${H}" class="w-full h-auto" role="img"
@@ -4388,21 +4583,53 @@ function detailHtml(d){
     return `<div class="${good?'text-emerald-300':'text-red-300'}">${k} · ${good?'+':''}${fmtNum(x.r_multiple,2)}R · ${uiLabel(Number(x.hit_tp1)?'tp1':Number(x.hit_sl)?'sl':'timeout')}</div>`;
   }).join('');
 
-  return `<div class="grid grid-cols-1 lg:grid-cols-3 gap-3 sm:gap-4">
-    <div class="lg:col-span-2">
+  // 2.5.7 — keep the chart on its own full-width row. The signal table lives
+  // inside a horizontal scroller and has a deliberate 1040px minimum width;
+  // nesting the old 3-column layout in its expanded <tr> made chart/details
+  // use the table's intrinsic width instead of the visible viewport, clipping
+  // them at desktop and at narrower breakpoints.
+  return `<div class="space-y-3 min-w-0">
+    <div data-path-chart class="w-full min-w-0 overflow-hidden">
+      ${hasPath ? `<div data-path-legend class="mb-1.5">${dotLegendHtml()}<div class="text-[10px] text-zinc-500 leading-5">${t('perf.pathLegend')}</div></div>` : ''}
       ${pathNote}${hasPath ? pricePathSvg(d) : levelBarsSvg(d)}
       <div class="flex flex-wrap gap-3 text-[10px] mt-1">
         <span class="text-zinc-400">${t('perf.outcomes')}:</span>${oc}
       </div>
     </div>
-    <div class="space-y-1.5 text-[11px]">
-      <div class="font-bold text-[11px] mb-1">${t('perf.components')}</div>
-      ${componentBars(s.components)}
-      <div class="border-t border-white/5 my-2"></div>
-      ${rows}
+    <div data-path-meta class="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0 text-[11px]">
+      <div class="space-y-1.5 min-w-0">
+        <div class="font-bold text-[11px] mb-1">${t('perf.components')}</div>
+        ${componentBars(s.components)}
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 min-w-0">
+        ${rows}
+      </div>
     </div>
   </div>`;
 }
+
+function sizeSignalDetail(detail, tr){
+  const scroller = tr && tr.closest('.table-scroll');
+  const content = detail && detail.querySelector('[data-detail-content]');
+  if (!scroller || !content) return;
+  const width = Math.round(scroller.clientWidth || scroller.getBoundingClientRect().width || 0);
+  if (width > 0) {
+    content.style.width = `${width}px`;
+    content.style.maxWidth = `${width}px`;
+  } else {
+    content.style.removeProperty('width');
+    content.style.removeProperty('max-width');
+  }
+}
+
+// The detail row sits inside the wide, horizontally scrolling signal table.
+// Keep the expanded detail area sized to the visible viewport when the desktop grid changes.
+window.addEventListener('resize', () => {
+  document.querySelectorAll('#perfBody tr.sig-detail').forEach(detail => {
+    const tr = detail.previousElementSibling;
+    if (tr && tr.matches('tr[data-sig]')) sizeSignalDetail(detail, tr);
+  });
+}, { passive: true });
 
 async function toggleSignalRow(tr){
   const id = tr.getAttribute('data-sig');
@@ -4415,8 +4642,9 @@ async function toggleSignalRow(tr){
 
   const detail = document.createElement('tr');
   detail.className = 'sig-detail';
-  detail.innerHTML = `<td colspan="11" class="bg-white/[.02] border-b border-white/5 p-3">${t('perf.loading')}</td>`;
+  detail.innerHTML = `<td colspan="12" class="bg-white/[.02] border-b border-white/5 p-0"><div data-detail-content class="min-w-0 p-3">${t('perf.loading')}</div></td>`;
   tr.after(detail);
+  sizeSignalDetail(detail, tr);
 
   const api = window.NBX && NBX.core && NBX.core.api;
   if (!api || typeof api.getJournalSignal !== 'function') { detail.remove(); return; }
@@ -4424,11 +4652,11 @@ async function toggleSignalRow(tr){
     const d = sigDetailCache[id] || await api.getJournalSignal(id);
     if (d && d.signal) sigDetailCache[id] = d;
     if (!d || d.error) throw new Error((d && d.error) || 'unavailable');
-    detail.firstElementChild.innerHTML = detailHtml(d);
+    detail.querySelector('[data-detail-content]').innerHTML = detailHtml(d);
     animateBars(detail);
     refreshIcons();
   } catch (e) {
-    detail.firstElementChild.innerHTML =
+    detail.querySelector('[data-detail-content]').innerHTML =
       `<div class="text-[11px] text-red-300">${t('perf.detailErr')}: ${String((e && e.message) || e).slice(0,140)}</div>`;
   }
 }
@@ -6065,6 +6293,14 @@ function renderQueueHeader(){
 
   return pend;
 }
+/* Distance of a plan level from the plan's entry, signed, as the card prints it
+ * under the price. The entry is the server plan's price, not the live mid: the
+ * stop/targets were derived from it, so that is the only base the percentages
+ * are honest against. Edited values (editor open) use the same base. */
+function queueLevelPct(entry, v){
+  if(!Number.isFinite(entry)||entry<=0||!Number.isFinite(v)) return '';
+  return PC((v-entry)/entry*100, 2, true);
+}
 function renderQueue(){
   const pend=renderQueueHeader();
   renderQueueFiltered();
@@ -6114,10 +6350,11 @@ function renderQueue(){
         </select>
         <span data-qclock="${q.id}" class="ms-auto chip num ${q.ttl!=null && q.ttl<60?'text-red-300':'text-zinc-400'}">${icon('timer','w-3 h-3')} <span data-qttl="${q.id}">${q.ttl==null?'—':fmtNum(Math.max(0,q.ttl))+(LANG==='fa'?'ث':'s')}</span></span>
       </div>
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] mb-3">
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] mb-3">
         <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('dk.price')}</div><div class="num font-bold">${fmtMarketPrice(q.entry, q.sym)}</div></div>
-        <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('col.stop')}</div><div data-qvalue="stop" class="num font-bold text-red-300">${fmtMarketPrice(q.stop, q.sym)}</div></div>
-        <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('col.tp1')}</div><div data-qvalue="tp1" class="num font-bold text-emerald-300">${fmtMarketPrice(q.tp1, q.sym)}</div></div>
+        <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('col.stop')}</div><div data-qvalue="stop" class="num font-bold text-red-300">${fmtMarketPrice(q.stop, q.sym)}</div><div data-qpct="stop" class="num text-[10px] text-zinc-500">${queueLevelPct(q.entry,q.stop)}</div></div>
+        <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('col.tp1')}</div><div data-qvalue="tp1" class="num font-bold text-emerald-300">${fmtMarketPrice(q.tp1, q.sym)}</div><div data-qpct="tp1" class="num text-[10px] text-zinc-500">${queueLevelPct(q.entry,q.tp1)}</div></div>
+        <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('col.tp2')}</div><div data-qvalue="tp2" class="num font-bold text-emerald-300">${fmtMarketPrice(q.tp2, q.sym)}</div><div data-qpct="tp2" class="num text-[10px] text-zinc-500">${queueLevelPct(q.entry,q.tp2)}</div></div>
         <div class="rounded-lg bg-white/[.02] border border-white/5 p-2"><div class="text-zinc-500 text-[10px]">${t('dk.riskPct')}</div><div data-qrisk="${q.id}" class="num font-bold text-zinc-400">${q.risk==null?'—':PC(q.risk,2,false)}</div></div>
       </div>
       <div data-qeditor="${q.id}" class="${q.edit&&q.edit.on?'':'hidden'} mt-2 mb-3 rounded-lg border border-amber-300/20 bg-amber-300/[.03] p-2.5">
@@ -6221,9 +6458,11 @@ function paintQueueRow(q){
   let note=row.querySelector('[data-qunknown]');
   if(unknown && !note){ note=document.createElement('div'); note.dataset.qunknown='1'; note.className='mt-2 text-[10px] text-amber-300'; row.appendChild(note); }
   if(note) note.textContent=gate.textContent;
-  for(const field of ['sizeQ','stop','tp1']){
+  for(const field of ['sizeQ','stop','tp1','tp2']){
     const n=row.querySelector(`[data-qvalue="${field}"]`), v=e?e[field]:q[field];
     if(n) n.textContent=Number.isFinite(v)?fmtMarketPrice(v,q.sym):'—';
+    const p=row.querySelector(`[data-qpct="${field}"]`);
+    if(p) p.textContent=queueLevelPct(q.entry,v);
   }
   const rr=row.querySelector('[data-qrr]'), values=e||q;
   const {data:execData}=queueExecution(q);

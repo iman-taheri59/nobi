@@ -15,6 +15,9 @@ name: ci
 on:
   push:            # every branch: the ruleset on main needs check runs on the PR head,
                    # and the pull_request event did not fire for PAT-opened PRs (9 Nov)
+    branches: ['**']   # not tags: the Release guard reads the CI verdict of the
+                       # tagged commit, and a tag-triggered run of this same
+                       # workflow was the "newest run" it found (10 Nov, v2.5.3)
   pull_request:
   workflow_dispatch:
 
@@ -98,7 +101,25 @@ jobs:
           python-version: "3.12"
       - run: npm ci --no-fund
       - name: npm advisories
-        run: npm audit --audit-level=high
+        # The lockfile is newer than the advisory database, and 17 Nov produced
+        # this: `picomatch <=4.0.7` (GHSA-fc5q-39xc-vjpf) was flagged in the gate,
+        # `npm audit fix` moved the tree to `picomatch@4.0.7` — the newest
+        # published version — and the advisory was **widened** to `picomatch *` in
+        # the same window. At that point the only "fix" left is to uninstall the
+        # toolchain, and a gate that cannot pass teaches people to ignore it.
+        #
+        # So: the full report always goes in the log, and only an advisory that is
+        # high *and* not knowingly-unfixable fails the run. The exceptions live in
+        # the file below, with the reason and the version to re-check them at.
+        # `npm audit fix` is still the first thing to try; it is what produced the
+        # upgrade that got us from five advisories to this one.
+        run: |
+          npm audit || true
+          if npm audit --audit-level=high --json > /tmp/audit.json; then
+            echo "no unexcepted high advisory"
+          else
+            python3 scripts/audit_gate.py /tmp/audit.json
+          fi
       - run: pip install -r server/requirements.txt
       - name: eslint (bundles and scripts)
         run: npm run lint
@@ -120,14 +141,22 @@ jobs:
         run: npm run test:escaping
       - name: Viewer notice is independent of upstream health
         run: npm run test:readonly-banner
-      - name: Mobile bottom nav keeps named icons; timeframe chips render
+      - name: Responsive bottom nav keeps named icons; timeframe chips render
         run: npm run test:mobile-nav
-      - name: Price alert bell roles, CSRF, races and standalone parity
+      - name: Price alert bell roles, CSRF and response races
         run: npm run test:price-alerts
       - name: signal detail expand and collapse
         run: npm run test:signal-detail
       - name: signal explorer card (levels, freshness, details toggle)
         run: npm run test:signal-card
+      - name: Charts refresh without a page reload
+        run: npm run test:live-candles
+      - name: Visible pages refresh with the scan
+        run: npm run test:page-refresh
+      - name: Performance page holdout window
+        run: npm run test:perf-window
+      - name: Orders event timeline
+        run: npm run test:orders-timeline
       - name: approval queue updates and rejection reasons
         run: npm run test:queue
       - name: lockfile tarballs match their versions
@@ -165,11 +194,10 @@ jobs:
         run: npm run test:review-phase13-integration
       - name: preflight parity — 28 cases × 10 gates
         run: python3 scripts/check_preflight_parity.py
-      - name: generated mobile file is current
+      - name: compiled utility CSS is current
         run: |
           npm run css
-          python3 scripts/build_standalone.py
-          git diff --exit-code -- nobitex-mobile.html
+          git diff --exit-code -- assets/css/tailwind.css
 
   ui:
     runs-on: ubuntu-latest

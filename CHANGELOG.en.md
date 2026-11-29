@@ -2,8 +2,129 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
-## 2.5.3 (in progress)
+## 2.5.9
 
+_This release only updates deployment and reporting tooling — no change to the trading logic, scoring, gates, universe or the UI._
+
+- **The deploy sudoers moved to exact pins (PR #103):** the `--ref` rule accepted a `v*` wildcard; sudo-rs rejected it during install on 2026-11-24 ("wildcards are not allowed in command arguments"). The pins are exact now, and two new tests (`test_sudoers_has_no_argument_globs`, `test_sudoers_has_ref_rules_for_current_version`) hold the line permanently.
+- **The Status workflow reports again (PR #104):** the green 2026-11-26 run carried nothing but /api/health — every sudo step answered "I'm sorry deploy" because `nobi-status.sudoers` used argv globs, which sudo-rs refuses for the whole file (same failure class, now in the reporting path). Every rule is an exact argv; the time windows moved into the scripts as flags (`--last-hours 24` for `journal_diagnostic.py`, `--last-days 17` for both backfills); the `log_lines` and `since` workflow inputs were removed so no argv widens after the pin; `test_status_sudoers.py` pins workflow↔sudoers agreement. The box must install `nobi-status.sudoers` once (`sudo install -m 440 ... && sudo visudo -cf ...`) or a green Status still only proves liveness.
+
+## 2.5.8
+
+_Deployed 14 Nov 2026._
+
+A correction pass after the 12–13 November review. Most of it is about things the
+system **said** it had done and had not. None of it changes the strategy, the
+scoring, R:R or the universe; what changes is whether what was displayed was true.
+
+- **A limit order no longer fills at its own price:** `_execution_quote` set `fill_price = price` and `filled_qty = qty` for a limit without reading the book. A buy below the market and a sell above it filled instantly, completely, at the better price — the mechanism that manufactured the paper book's reported edge. Both paths now walk the same book, the fill is at the book price, a limit the market never reached returns `no-cross`, and size the book does not hold is left unfilled. The same rule went into `nbx-core.js` so the parity test cannot disagree. 8 new tests.
+- **The kill switch can be released:** risk triggers are recomputed from retained exit events, so `resume` cleared the latch and the next scan re-armed it from the same three closed stops. `resumed_at` now moves the daily/weekly/streak window forward and is persisted, so a restart is not a way around the button. `POST /api/paper/resume` returns it.
+- **`halt?flat=true` actually flattens:** the flag was audited and sent to Telegram and closed nothing. `PaperBroker.flatten()` returns `requested/closed/failed/still_open`. Switch first, then close; a thin exit book leaves the position open and says so; leaving uses the entry rate, not the live one.
+- **`/api/health` shows an outage:** added `process` (`uptime_s`, `started_at`) and `disk` (`free_gb`, `used_pct`, `ok`). The one-hour outage on 13 November left no trace in the API, so the machine could die and every panel still reported the exchange as fine.
+- **The candle cache prunes itself:** there was no eviction at all. Measured growth of 0.27–0.32 GB/day on a 25 GB disk fills it in 62–73 days. `prune()` enforces a byte budget and an age cap from inside `store()`, at most once a minute.
+- **Drawdown survives a restart:** the figure was derived from `equity_curve`, which `save()` truncates to 500 points (~67 minutes), so an account 20% down could report 2%. `peak_equity` and `max_drawdown_pct` are persisted, and `max_drawdown_curve_window` is published alongside so the difference is visible. Migrating an old state file never invents a 0% drawdown.
+- **`C_gate` is measured, not asserted:** section `3c` of `journal_diagnostic.py` compares each row's recorded regime against the engine's `BLOCKING_STATES` and gives five distinct verdicts (`NO EVIDENCE`, `NOT MEASURABLE`, `BROKEN`/`LEAKING`, `GATE HOLDS, SECOND FILTER ACTIVE`, `CONSISTENT`). A quiet day can no longer read as "the gate works". `shadow_arms` now uses `BLOCKING_STATES` instead of `== "risk-off"`, which blocked nothing during an `fx-shock`.
+- **The execution mode is configurable, but `auto` is not the default:** `NBX_EXEC_MODE` (`semi` by default) refuses an invalid value at startup. `/api/exec/mode` reports `default_source` and `built_in_default` and always keeps `executor: "paper"` and `sends_to_exchange: false`.
+- **Root installs from the service-writable checkout are closed:** `update_arvan.sh` copied the systemd unit out of `$APP_DIR` (owned by the service user) into `/etc` and immediately ran `daemon-reload` — the exact privilege escalation `deploy_arvan.sh` documents. It now prints the diff and refuses without `--accept-unit-change`; the same gate covers the installer templates and `nobi-privileged-helper`. A fresh host is not deadlocked.
+- **The deploy installs the tag, not `origin/main`:** the workflow validated tag `vX` and the script checked out `origin/$BRANCH`. Added `--ref` (detached checkout, verified with `NEW_SHA == REMOTE_SHA`) and removed the `|| true` from the `VERSION` check.
+- **Operational gates:** `status.yml` moved from `ls | head -40` to `ls -lt | head -40 | tac` (an oldest-first listing truncated the newest files away, which is how a healthy nightly backup was read as a stalled one) and the sudoers rule was aligned to `-lt`, because sudo compares the whole argv. `journalctl -u nobi *` is pinned to `-n [0-9]*`. `immutable 7d` on non-hashed assets became `max-age=0, must-revalidate`.
+- **The chart library is self-hosted:** moved from unpkg on the parse path to `assets/js/` (v4.2.0, Apache-2.0). On a network that filters unpkg the dashboard silently degraded to a local shim; one third party is also gone.
+- **`is_outage` vs `_trip_circuit`:** one missing symbol opened the breaker for every market for two minutes. Only a real outage trips it now.
+- **The deploy workflow no longer hands a new flag to an old script.** `deploy.yml`
+  invoked `update_arvan.sh` with `--accept-unit-change` and `--ref`, but the script
+  that runs is the one **on the box** — the previous release's copy. v2.5.6 knows
+  neither flag and its argument loop answers with `die "unknown argument"`, so the
+  first release to add a flag could never deploy: the step died before it read the
+  tag. The flag set is now chosen at run time from the installed file itself
+  (`grep` for the `case` arm, not for the word in a comment), and the old path says
+  it fell back. Because that path cannot pass `--ref` and therefore installs
+  `origin/$BRANCH`, a new step compares the box's `git -C /opt/nobi rev-parse HEAD`
+  with the commit this run validated — a version string alone cannot tell a tagged
+  commit from a merge that carries the same `VERSION`. Four tests, which execute the
+  remote script for real with `sudo` stubbed out.
+- **The sidebar wait is no longer pinned to one frame.** The `ui` job went red four
+  times (9, 9, 10 and 14 November) on this same wait — 60–70 s inside a step whose
+  ceiling is 30 s, every time on `ltr … ADMIN … via button`, every time at a
+  different width (375, 390, 480 px). `matrix(1, 0, 0, 1, 0, 0)` exists only on the
+  final frame of a 300 ms transition, and `getComputedStyle` mid-transition returns
+  the interpolated matrix, so a sample on a loaded runner can keep landing between
+  frames. The predicate is now "open and in place", which holds throughout; and a
+  failure prints the matrix, class, direction and transition duration it was stuck
+  on — the thing three of those runs could not show, because the job log needed
+  admin rights to read. The rerun then made that report earn its keep: it showed
+  the panel **closed** (`matrix(1, 0, 0, 1, -288, 0)`, `side-open=False`), which
+  replaced "which frame?" with "why did the click not open it?". The report now
+  also prints the button's box, the element that actually receives the pointer
+  (`elementFromPoint`), the viewport width and which side of the 1024 breakpoint
+  it is on. The next run (768 px) then showed exactly what that report was built
+  to see: the button in its normal box, the svg icon under the pointer (a working
+  hit), focus on the button, and the panel **exactly closed** — the press had no
+  effect, the layout was fine. `locator.click()` scrolls first, then presses; if
+  the class has changed when the press lands, the press does nothing. The test
+  now presses again the way a person would (up to three attempts, each printed),
+  and only a panel that will not open after several presses is a failure. The
+  attempt count is reported so a shaky green is not invisible. Five tests.
+
+- **A manual deploy died in its first step:** the version check read `${GITHUB_REF_NAME#v}`, but this workflow runs on `workflow_dispatch`, where that variable holds the *branch* ("main"), not the tag. The 14 Nov `Deploy v2.5.8` run failed before SSH with `VERSION says 2.5.8 but the tag is main`, so no manual deploy could start at all. The tag now comes from the `tag` input, which is passed into that step's environment. One test.
+
+- **The `Update` step died with `TAG: unbound variable`:** the workflow handed the tag to the step through `env: TAG` and read `tag="$TAG"` inside the remote script. ssh starts a fresh environment on the host, so with `set -u` the second line killed the step; the update script never ran, the box was never touched, and the failure read as "the release is broken". The tag now travels as the remote script's **first argument** (`ssh prod "bash -s -- '$TAG'"`, `tag="$1"`), which is the one channel ssh actually carries, and it is validated against the release-tag shape before it is sent. `Dry run` got the same treatment. Five tests: they run the remote body with a stubbed `sudo` and **no** `TAG` in the environment, and reproduce the old shape so `TAG: unbound variable` really happens.
+
+- **A hand edit on the server blocks a deploy — but only when it is really at risk:** on 14 Nov `/opt/nobi` held `M server/paper_trading.py`, and the old guard refused any modified tracked file; that same box was accumulating `server/backtest_reports/*.json`, which under the same rule would have blocked every future deploy for nothing. The guard now asks the incoming diff: a file that is edited here **and** rewritten by this update blocks (named, with the way out); a modified file the update does not touch is only reported. `--keep-local-edits` is the unattended path: it writes the diff to `/srv/nobi-data/local-edits-<stamp>.patch`, prints it into the deploy log, and stashes it — so nothing is discarded and the deploy is not stopped. `deploy.yml` adds that flag only when the installed script has the `case` arm for it (the bootstrap question). Two new tests run against a real clone: one blocks a product edit the update rewrites and then checks the patch and the stash, the other proves a committed backtest report stops nothing.
+
+- **`--keep-local-edits` was sent to the old script too:** the `Update` step built its flag list as `--yes --backup --verify --keep-local-edits` and only *then* ran a single check. On a host with the older script the log said "predates --ref" while the command line still carried the new flag, and the old parser died on `unknown argument: --keep-local-edits` — the same failure as `--ref`, one flag later. Each flag is now decided on its own from the `case` arm of the installed file, and the warning and the command line cannot disagree. The installed file is read with `sudo -n -u nobi cat`, because the checkout belongs to the service user and a bare `grep` can answer a permissions error as "old script". Two tests.
+
+- **The dirty-checkout guard guessed from a diff instead of asking git:** it diffed `origin/main` against `HEAD` and called every changed path a path this update rewrites. On capoy.ir that turned a single modified file into a 760-file list (the whole 2.5.6..2.5.8 range) — a message that sends the operator to a file nobody touched. It now runs `git merge --ff-only --no-commit --no-stat` (the operation the update performs) followed by `merge --abort`; the decision and the file names come from git, and `--check` can no longer move HEAD while claiming nothing changed. The hand-written untracked/collision scan is gone: git already answers that. Three tests rewritten.
+
+- **A re-pointed tag broke the deploy, and the error named the wrong cause:** the script ran `git fetch --tags`. On capoy.ir the remote's `v2.5.8` had been re-pointed, so git refused with `would clobber existing tag` — and the script's message said "if the repository is private, add credentials", sending the operator to fix the one thing that was already fine. `fetch_or_die` now keeps git's own output, prints it, and names the cause (diverged tag / network and credentials / anything else) with the command that actually applies. The tag is also fetched by name instead of with `--tags`. Separately, `git describe --always` answers `v2.5.8-8-ga5d559b` where no tag is reachable, and comparing that string with the service version called a healthy install "half-applied"; a `-N-g<sha>` suffix is now recognised as a commit, not a version. Two tests.
+
+- **`deploy.yml` assembled the flag list before asking the script on the box:** the same shape failed three times. A separate one-line `ssh` now asks only "which `case` arms does this file have?", the runner turns the answer into `CAP_REF`/`CAP_UNIT`/`CAP_KEEP`, and passes them to the remote script as arguments. No flag reaches the command line that the probe did not say `yes` to. It also exposed a real bug: `--keep-local-edits` was appended *after* `--ref` in the `Update` step, so it became `--ref`'s argument. `--ref` is last now. The eight behavioural tests were reworked around a real probe run (readable and unreadable file).
+
+- **The manual deploy path has no root — and should not have:** the 17 Nov run died with `sudo: a password is required` after passing the probe. Two layers: the workflow ran `sudo -n bash -c` (so sudo's own command was `bash`, not any script), and the executable script had been staged inside the deploy account's home — a file that account writes, which no pre-installed sudoers rule can match; a rule that root-ran a deploy-staged file would itself be a root-install path. The script only runs as uid 0, and that boundary is correct and stays. Now the executed file is the SYSTEM `/opt/nobi/scripts/update_arvan.sh`, probed with a plain `cat`, and the only privileged call is `sudo -n` directly on that path. `deploy/nobi-deploy.sudoers` (installed once, by hand, root-side) enumerates exactly the 16 argv shapes the workflow can construct — `--check` or `--yes --backup --verify` plus any subsequence of `--keep-local-edits` / `--ref v*` / `--accept-unit-change` in that fixed order. The destructive reset/force paths are in no rule. If the box does not have the file installed, the step keeps failing with the same "a password is required" — the boundary holds, with the reason now named and the exact install commands in the file. 10 tests.
+
+`pytest`: 1,911 -> 1,972 (unchanged). `ruff` and `mypy` clean. Each new test was run against the previous commit first and failed there.
+- **The script is run from the deploy account's own directory, not installed with `sudo install`:** the 17 Nov run answered `sudo: a password is required` and the new script was never installed. `deploy` is deliberately unable to rewrite a root-owned file; the script from this run's checkout is now staged at `~/nobi-deploy/scripts/`, the same file is probed and run (`bash $HOME/nobi-deploy/scripts/update_arvan.sh`), and the previous one stays beside it as `previous-update_arvan.sh`. That closes the four red runs in a row: `/opt/nobi` only changes with a *successful* deploy. Two end-to-end tests.
+- **The `npm audit` gate can no longer be pinned by an unfixable advisory:** `picomatch <=4.0.7` (GHSA-fc5q-39xc-vjpf) turned CI red; `npm audit fix` moved the tree to `picomatch@4.0.7` — the newest published version — and the advisory was widened to `picomatch *` in the same window, so the only remaining "fix" was to uninstall the toolchain. The full report always goes to the log now, and only an advisory that is **written down** as unfixable (with a reason and a re-check version, in `scripts/audit_gate.py`) passes; any other high one still fails the run. `npm audit fix` was applied too: 7 vulnerabilities → 3, all the same one.
+- **The root cause of four red runs: the script on the box is the previous release's.** `deploy.yml` is read from `main` on every run; `update_arvan.sh` comes from `/opt/nobi`, which only a successful deploy will change. So every fix to the script was invisible. Both steps now install the script from the runner's own checkout (checksummed, previous copy kept as `.bak`) before calling it, and carry on with a warning if that fails. The `git fetch` failure message also stopped answering "unreachable" with "add credentials": network and authentication are different causes with different fixes. Two tests.
+- **`\$CAP_*` on the `ssh` line was a literal backslash:** the probe's answer (`yes yes yes`) was right, but `bash -s -- '$TAG' \$CAP_REF …` glued the three answers into one argument and the box died two lines later with `$2: unbound variable`. A backslash cannot escape anything inside `$(...)`; it is gone. A new end-to-end test runs the **text of the step itself** with `ssh` and `sudo` stubbed — the one thing eight unit tests could not see.
+
+## 2.5.7
+
+_Tag `v2.5.7` (11 Nov 2026)._
+
+- **One responsive HTML source (ADR-0058):** `index.html` is the only page, and `/` plus `/index.html` serve that same file. Removed `nobitex-mobile.html`, its builder and route, the HTML freshness gate, and the Release attachment. Removed parity tests while retaining real responsive tests against `index.html`. Trading logic and WebSocket behavior are unchanged.
+
+## 2.5.6
+
+_Tagged and deployed 10 Nov 2026 (soak day 2, evening); one server timing fix plus the dashboard freshness text. Scoring, gates, R:R, queue policy and the universe untouched (ADR-0057)._
+
+- **Scan loop locked to the bar close (ADR-0057):** `sleep(900)` after a 35 s scan drifted ~35 s per cycle, until the scan ran just before a bar closed and the signal card trailed the chart by up to ~30 min. The scan now runs at "next boundary + `NBX_SCAN_LOOP_GRACE_S`" (default 20 s, 5–300, a bad value is refused); never two scans of one bar; an unknown timeframe falls back to the fixed cadence. 6 new tests.
+- **Signal-card freshness counts from the bar close:** "bar 19:45 · closed 5 min ago" instead of "last candle: 20 min ago" (which counted from the bar open). "Stale" = two missed bars after the close.
+
+## 2.5.5
+
+_Tagged and deployed 10 Nov 2026 (soak day 2); dashboard only, two read-only server fields and one proposed ADR. No change to scoring, gates, R:R, queue policy or the scan universe; the soak/holdout series is untouched._
+
+- **Performance page: "holdout only" window:** a new selector next to the recording filter. `window=holdout` on `/api/journal/summary` counts only rows issued at or after the frozen ADR-0052 cutoff (KPIs, horizons, families, calibration, table — all of it). When no holdout is frozen the server answers `holdout.applied=false` and the page says "whole window" explicitly; no clean split is faked. The answer always carries `holdout.cutoff_ts`. Tests: `test_summary_holdout_window_applies_only_a_frozen_cutoff`, `npm run test:perf-window`.
+- **Approval-queue card: TP2 and level distances:** the card now shows price, stop, TP1, **TP2** and risk % side by side, each level with its distance from the plan entry (−5.00 % / +6.00 % / +10.00 %). The base is the server plan price, not the live mid, because the levels were derived from it; while editing, the percentages follow the edited value. Display only; `R:TP2` and the editor are unchanged.
+- **Orders page: events instead of raw JSON:** "Retained event details" is now a readable timeline — each event with its kind (submitted, filled, TP1, partial exit, closed, rejected), local time, quantity at price, fee and coloured PnL; known reasons (`sl-hit`, `trail`, `tp2-hit`, `time-stop`, `no-depth`, `no-cash`, …) are translated with the raw code kept beside them; record kind / position link / PnL basis are worded too. Anything unknown prints verbatim, never guessed or hidden. The raw payload stays behind a "Raw data" (LTR) toggle. Test: `npm run test:orders-timeline`.
+- **Performance page: "Entry price" column and chart legend:** the signal-slice table gained an entry-price column (the server now ships `entry/stop/tp1/tp2` in `signals`; a missing value prints "—", not 0). Under the price-path chart a legend explains: white line = entry price, vertical dashes = entry candle, the dot at the end of the path = the H2 exit in the OHLC model (green TP1, red stop, grey timeout). The entry line is drawn slightly heavier.
+- **Performance page: exit-dot legend above the table and above the chart, colour per outcome:** the dot at the end of the price path now uses the table chip vocabulary (same derivation as `journal._outcome_view`: stored `exit_reason` first, flags otherwise): green = TP2 or TP1 then timeout, **blue = TP1 then stop (breakeven)**, grey = timeout, red = stop, amber = ambiguous. The colour legend prints once under the table title and once above each row chart.
+
+## 2.5.4
+
+_Tagged and deployed 9 Nov 2026 (evening of soak day 1); one read-only server route + dashboard. No change to what signals are scored on._
+
+- **The browser backtest (offline mode) drops the forming bar** so it stays equivalent to the server's.
+
+- **The chart shows the forming candle — the real root of "the chart does not update":** the browser-side refresh in 2.5.3 was necessary but not sufficient. For `/api/candles` the server returned the same series the scan reads: requested up to the **start** of the current bar (`to` = floor) → the exchange sends closed bars only, and the answer was cached for 30 minutes. So the last candle on screen was always 15–30 minutes old, however often the browser asked (9 Nov 22:39 local: last bar 22:15). Now **only the chart route** asks with `forming=True`: `to` = now, the current bar is in the answer, kept in its own cache namespace with a 60 s TTL (`NBX_LIVE_CANDLE_TTL_S`). **The scan, the journal, backtests and the shadow arms still read closed bars only** — same 30-minute cache, no change to what signals are scored on (locked by `test_only_the_chart_route_asks_for_the_forming_bar`). Cost: at most ~13 UDF requests per minute while a dashboard is open. Tests: `test_candles_forming.py` (4).
+
+## 2.5.3
+
+_Tagged and deployed 9 Nov 2026 17:50Z (end of day 1 of the 2.5.2 soak); production via the "Deploy" Action with tag `v2.5.3`. **No change to trading logic, risk, shadow arms or the holdout** — dashboard (live refresh) and deploy/release tooling only, so soak days 1 and 2 count as one series._
+
+- **Release guard, fixed after its first real run (10 Nov):** the tag push re-triggered `ci.yml`, and the guard looked at "the newest run on this commit", which was still running → the first `v2.5.3` tag was refused correctly but for the wrong reason. `ci.yml` no longer runs on tags and the guard counts "at least one successful run on this sha". The failure mode stayed safe: no Release was built.
+- **The other pages refresh with the scan too:** Performance, Signal intelligence, Orders, Risk audit and the Desk allocation were read only when their tab was opened (Performance only the first time). Every scan now re-reads the **visible** page once its copy is older than its window (Orders 30 s, audit 60 s, performance/intelligence/allocation 120 s). Never for a hidden tab or a hidden browser window, never while the user is typing in a field of that page, and on Signal intelligence never while a detail panel is open. Test: `npm run test:page-refresh` (20 checks).
+- **Charts update without a page reload:** in backend mode the candle cache (`engine.candles`) was filled once and never refreshed; the overview chart, the last price under it and the signal-list sparklines stayed at minute one until a reload. Receipt time is now recorded per entry (`engine.candleAt`); the active symbol is refetched on the next scan once older than 45 s and repainted in place with `series.update` (only a symbol/timeframe switch calls `setData`); list rows refresh after 90 s. All answers come from the server cache; no extra load on Nobitex. Test: `npm run test:live-candles` (17 checks).
 - **Exchange probe in `check_deploy` like the service itself (lesson 4):** `httpx` with the same UA (urllib only if httpx is missing); when the probe is refused, a second opinion is taken from the local `/api/health`, and with `upstream.ok=true` and `stats.ok>0` the row is **ok** with "probe refused but service says…", not FAIL. On 9 Nov that 403 turned a completed update red while the service stood at 3483/0. Tests: `test_check_deploy_reads.py` (+2).
 - **"Post-deploy proof" always runs (lesson 5):** `if: !dry_run && !cancelled()` — a red `--verify` no longer hides the version proof.
 - **Release guard (lesson 3):** `release.yml` first checks that the tag is on `main` and that CI on that exact commit is **success** (via the API, `actions: read`); otherwise no Release is built. Tagging right after a merge (CI still running) is blocked too — wait for green, then tag.

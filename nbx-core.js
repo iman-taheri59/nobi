@@ -852,6 +852,26 @@
         gates: [], blocked: true, blocked_by: null,
       };
       if (!(px > 0) || !(qty > 0)) return Object.assign({}, empty, { error: 'precision' });
+      /* A limit order is not a promise to fill. The standalone broker has no
+       * book, only the last traded price it is given, so the honest test is
+       * whether the given price is reachable at all: a buy limit above the
+       * last trade is marketable, a buy limit below it is not. This mirrors
+       * `PaperBroker._execution_price(..., limit=price)` on the server, which
+       * checks the same condition against real depth. Without it the browser
+       * accepted orders the server refuses, and the parity test said so. */
+      const last = +((NBX.core && NBX.core.engine && NBX.core.engine.universe || [])
+        .find((u) => u && u.symbol === sym) || {}).last || 0;
+      if (last > 0) {
+        const crosses = side === 'buy' ? px >= last : px <= last;
+        if (!crosses) {
+          return Object.assign({}, empty, {
+            error: 'no-cross',
+            blocked_by: 'no-cross',
+            message: 'no-cross: book did not trade through the limit ' + px +
+                     ' for ' + side + '; nothing filled',
+          });
+        }
+      }
       const exits = fallbackExits(px, side);
       const stop = +(payload.stop ?? exits.stop);
       const tp1 = +(payload.tp1 ?? exits.tp1), tp2 = +(payload.tp2 ?? exits.tp2);
@@ -1846,7 +1866,7 @@
     async getJournalSummary(opts) {
       const o = opts || {}, qs = new URLSearchParams();
       qs.set('days', String(o.days || 90)); qs.set('limit', String(o.limit || 60));
-      for (const k of ['tf', 'source', 'origin']) if (o[k]) qs.set(k, o[k]);
+      for (const k of ['tf', 'source', 'origin', 'window']) if (o[k]) qs.set(k, o[k]);
       if (this.standaloneMobile) return { ok: false, standalone: true, error: 'requires-server' };
       try {
         const r = await this.get(cfg.pythonApi + '/journal/summary?' + qs.toString(), 1);
@@ -2140,7 +2160,14 @@
       const sym = normSymbol(symbol);
       const engine = NBX.core && NBX.core.engine;
       const existing = engine && (engine.candles[sym + ':' + tf] || engine.candles[sym]);
-      if (existing && existing.length >= 200) return existing;
+      if (existing && existing.length >= 200) {
+        // 2.5.4: the chart series now ends on the bar that is still forming.
+        // A backtest is closed bars only, like the server's — drop the live one.
+        const tfSec = { '15m': 900, '1h': 3600, '4h': 14400, D: 86400 }[tf] || 900;
+        const last = existing[existing.length - 1];
+        const closed = last && Number(last.t) + tfSec > Date.now() / 1000 ? existing.slice(0, -1) : existing;
+        return closed.length >= 200 ? closed : [];
+      }
       // Nothing local to run on: the caller decides how to tell the user.
       return [];
     }

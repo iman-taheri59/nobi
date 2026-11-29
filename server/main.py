@@ -25,8 +25,8 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
-import sys
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
@@ -488,10 +488,6 @@ async def lifespan(_app: FastAPI):
     # which is what the dashboard's Diagnostics page reads.
     errorlog.install()
     setup_api.ensure_setup_token()
-    # A stale inlined page is a deploy-time problem. Rebuild it here — once,
-    # before the first request — when the checkout asks for it; `GET /` must
-    # never wait for `npm`.
-    _build_page_once()
     # Fail closed and loudly. A process that starts with a configuration its
     # guard rails cannot describe is worse than one that refuses to start.
     problem = startup_problem()
@@ -573,7 +569,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="nobiTrader",
-    version="2.5.2",
+    version="2.5.9",
     lifespan=lifespan,
 )
 
@@ -683,7 +679,7 @@ async def no_cache_queue_clocks(request: Request, call_next):
 async def response_hardening(request: Request, call_next):
     """Apply browser security headers on every response, not only nginx locations.
 
-    The app also runs without nginx (local dev, standalone download, tests), so
+    The app also runs without nginx (local development and tests), so
     frame/MIME/referrer protection cannot depend on proxy ``add_header``
     inheritance. HSTS is emitted only when the client transport is HTTPS.
     Authenticated/API JSON is private and uncacheable by default.
@@ -923,15 +919,6 @@ def composite_score(ta: float, liq: float, fa: float | None) -> tuple[float, str
         w = TA_W + LIQ_W
         return round((TA_W * ta + LIQ_W * liq) / w, 1), "ta+liq"
     return round(TA_W * ta + FA_W * fa + LIQ_W * liq, 1), "ta+fa+liq"
-
-
-def _short_proc_error(exc: Exception) -> str:
-    """The one line worth logging from a failed subprocess call."""
-    err = getattr(exc, "stderr", None) or b""
-    if isinstance(err, bytes):
-        err = err.decode("utf-8", "replace")
-    lines = [ln.strip() for ln in str(err).splitlines() if ln.strip()]
-    return lines[-1][:300] if lines else str(exc)[:300]
 
 
 #: Sent to the dashboard whenever a number cannot be fetched. The UI renders it
@@ -1188,6 +1175,56 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
+#: When this process started. A monitor needs "how long has this been up" to
+#: tell a restart from a long outage; `NRestarts` lives in systemd, and a machine
+#: that is powered off cannot report its own gap.
+_PROCESS_STARTED_AT = time.time()
+
+#: Below this, `/api/health` says the disk is a problem. check_deploy uses 1 GB
+#: because a deploy needs room to unpack; this is an earlier warning line.
+DISK_WARN_GB = float(os.getenv("NBX_DISK_WARN_GB", "3"))
+
+
+def _process_snapshot() -> dict:
+    """Uptime of this process, in seconds and as an ISO instant."""
+    started = _PROCESS_STARTED_AT
+    return {
+        "started_at": datetime.fromtimestamp(started, UTC).isoformat(),
+        "uptime_s": round(max(0.0, time.time() - started), 1),
+        "started_ts": started,
+    }
+
+
+def _disk_snapshot() -> dict:
+    """Free space where the data actually lives.
+
+    An outage on this host was invisible in the API because nothing reported
+    free space while the cache grew ~0.18 GB a day. `ok` is the advisory line,
+    not a kill switch: the service keeps serving and says so.
+    """
+    path = Path(os.getenv("NBX_DATA_DIR") or ".").resolve()
+    # A data directory the service has not created yet is not a disk fault, and
+    # a monitor must not read `ok: null` because of one. Ask the nearest parent
+    # that exists — it is the same filesystem, which is the question.
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as exc:
+        return {"ok": None, "error": f"{type(exc).__name__}: {exc}", "path": str(path)}
+    free_gb = usage.free / (1024 ** 3)
+    total_gb = usage.total / (1024 ** 3)
+    return {
+        "ok": free_gb >= DISK_WARN_GB,
+        "path": str(path),
+        "total_gb": round(total_gb, 1),
+        "free_gb": round(free_gb, 1),
+        "used_pct": round((usage.used / usage.total) * 100, 1) if usage.total else None,
+        "warn_below_gb": DISK_WARN_GB,
+    }
+
+
 def _upstream_snapshot() -> dict:
     age = time.time() - _upstream["ts"] if _upstream["ts"] else None
     stale = _upstream["ok"] is None or age is None or age > UPSTREAM_TTL_S
@@ -1260,6 +1297,12 @@ async def health():
             "success_rate": round(client.stats.success_rate(), 1),
             "last_latency_ms": client.stats.last_latency_ms,
         },
+        # A one-hour outage left no trace anywhere. There was no field for "how
+        # long has this process been up" and none for "is the disk filling" — so
+        # the machine could die and every panel still said the exchange was
+        # fine. Both blocks are read from the process and the filesystem.
+        "process": _process_snapshot(),
+        "disk": _disk_snapshot(),
     }
 
 
@@ -1740,7 +1783,9 @@ async def signals(tf: str = Query("15m", pattern="^(15m|1h|4h|D)$"), refresh: bo
 @app.get("/api/candles/{symbol}")
 async def candles(symbol: str, tf: str = Query("15m", pattern="^(15m|1h|4h|D)$"), count: int = 260):
     try:
-        rows, src = await client.get_candles_ex(symbol, tf, max(60, min(count, 2000)))
+        # The chart shows the bar the market is in, not the last
+        # one it closed. The scan never reads this route.
+        rows, src = await client.get_candles_ex(symbol, tf, max(60, min(count, 2000)), forming=True)
     except UpstreamUnavailable as e:
         return {
             **upstream_error("candles", str(e)),
@@ -1956,10 +2001,57 @@ async def _scan_loop() -> None:
     if not every:
         return
     tf = os.getenv("NBX_SCAN_LOOP_TF", "15m")
-    log.info("scan loop: every %d s on %s (the ledger no longer needs an open tab)", every, tf)
+    grace = scan_loop_grace_seconds()
+    log.info(
+        "scan loop: on %s, %d s after each bar closes (cap %d s; the ledger no longer needs an open tab)",
+        tf, grace, every,
+    )
     while True:
-        await asyncio.sleep(every)
+        # 2.5.6 — wait for the *bar*, not for a stopwatch. `sleep(every)` after a
+        # 35 s scan drifted the tick ~35 s later every cycle (11:15:27 → 11:31:04 →
+        # 11:46:39 …), so for part of each hour the scan ran just *before* a bar
+        # closed and judged the previous one — a card up to ~30 min behind the
+        # chart. Aligning to the close keeps the lag at `grace` + scan time.
+        await asyncio.sleep(scan_loop_delay(tf, every, grace))
         await _scan_loop_tick(tf)
+
+
+#: Seconds after a bar closes before the scheduled scan asks for it. The venue
+#: finalises the candle a few seconds after the boundary; asking too early reads
+#: a forming bar as closed. Not a preference: same floor/ceiling rule as the loop.
+SCAN_LOOP_GRACE_DEFAULT_S = 20
+
+
+def scan_loop_grace_seconds(value: str | None = None) -> int:
+    raw = os.getenv("NBX_SCAN_LOOP_GRACE_S") if value is None else value
+    if raw is None or str(raw).strip() == "":
+        return SCAN_LOOP_GRACE_DEFAULT_S
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"NBX_SCAN_LOOP_GRACE_S={raw!r} is not a whole number of seconds") from None
+    if n < 5 or n > 300:
+        raise ValueError(f"NBX_SCAN_LOOP_GRACE_S={n} must be between 5 and 300")
+    return n
+
+
+def scan_loop_delay(tf: str, every: int, grace: int, *, now: float | None = None) -> float:
+    """Seconds to sleep before the next scheduled scan.
+
+    Bar-aligned: the next `tf` boundary plus `grace`. If a scan would land less
+    than `SCAN_LOOP_MIN_S` away (e.g. the loop just ran at the boundary), the one
+    after that is chosen — never two scans of the same bar. `every` stays the cap
+    for timeframes the table does not know, so an unknown `NBX_SCAN_LOOP_TF`
+    degrades to the old fixed cadence instead of a tight loop.
+    """
+    step = signal_journal.TF_SECONDS.get(tf)
+    if not step:
+        return float(every)
+    stamp = time.time() if now is None else now
+    nxt = (math.floor(stamp / step) + 1) * step + grace
+    if nxt - stamp < SCAN_LOOP_MIN_S:
+        nxt += step
+    return max(float(SCAN_LOOP_MIN_S), nxt - stamp)
 
 
 async def gate_prefetch(ranked: list[dict], *, n: int | None = None, concurrency: int = 4) -> dict:
@@ -2149,23 +2241,41 @@ async def journal_summary(
     origin: str | None = Query(None, pattern="^(live|backfill)$"),
     days: int = Query(90, ge=1, le=3650),
     limit: int = Query(60, ge=1, le=500),
+    window: str = Query("all", pattern="^(all|holdout)$"),
 ):
     """Everything the Performance page needs, plus its own provenance.
 
     `origins` separates predictions the engine issued in real time (`live`)
     from rows reconstructed backwards for research (`backfill`); merging them
     silently would let a backfill flatter the hit-rate.
+
+    `window=holdout` (2.5.5) keeps only rows issued at or after the frozen
+    holdout cutoff (ADR-0052) — the data nobody looked at while tuning. When no
+    cutoff is frozen the answer is the full window and says so
+    (`holdout.applied=false`), rather than pretending a clean split exists.
     """
     conn = signal_journal.connect()
     try:
+        since = int(time.time()) - days * 86400
+        frozen = signal_journal.holdout(conn)
+        cutoff = int(frozen["cutoff_ts"]) if frozen and frozen.get("cutoff_ts") else None
+        applied = window == "holdout" and cutoff is not None
+        if cutoff is not None and applied:
+            since = max(since, cutoff)
         payload = signal_journal.summary(
             conn,
             tf=tf,
-            since=int(time.time()) - days * 86400,
+            since=since,
             source=source,
             origin=origin,
             limit=limit,
         )
+        payload["holdout"] = {
+            "cutoff_ts": cutoff,
+            "frozen_at": frozen.get("frozen_at") if frozen else None,
+            "requested": window,
+            "applied": applied,
+        }
         payload["origins"] = {
             r["origin"]: r["n"]
             for r in conn.execute("SELECT origin, COUNT(*) AS n FROM signal_log GROUP BY origin")
@@ -4695,21 +4805,41 @@ async def paper_halt(request: Request, flat: bool = Query(False)):
     to claim both unconditionally.
     """
     broker = get_broker(EQUITY, client, risk)
+    # Order matters: arm the switch *first*, then close. If the flat came first,
+    # a scan landing between the two steps could open a new position into a
+    # book that was supposed to be empty.
     broker.halted = True
     risk.halted = True
     risk.trigger_reasons = sorted(set(getattr(risk, "trigger_reasons", []) or []) | {"manual-halt"})
     broker.save()  # the latch must outlive the process
-    log.warning("paper trading halted by API request (flat=%s)", flat)
-    audit_id = audit("paper.halt", detail={"flat": flat}, request=request)
+
+    # `flat` used to be reported and audited but never acted on: an operator was
+    # told the book had been flattened while every position stayed open.
+    flat_result = await broker.flatten(reason="manual-flat") if flat else None
     opened = sum(1 for p in broker.positions.values() if p.state != "CLOSED")
+    log.warning("paper trading halted by API request (flat=%s, closed=%s)",
+                flat, (flat_result or {}).get("closed", 0))
+    audit_id = audit(
+        "paper.halt",
+        detail={"flat": flat, "flat_result": flat_result, "open_after": opened},
+        request=request,
+    )
+    if flat_result is None:
+        summary = f"open positions {opened}"
+    elif flat_result["failed"]:
+        summary = (f"flat: closed {flat_result['closed']}/{flat_result['requested']}, "
+                   f"{flat_result['failed']} still open")
+    else:
+        summary = f"flat: closed {flat_result['closed']}/{flat_result['requested']}"
     tg = await notify.send(
-        f"🛑 Nobi: kill switch armed\nopen positions {opened}\nflat request {flat}\n"
-        f"audit #{audit_id}"
+        f"🛑 Nobi: kill switch armed\n{summary}\nflat request {flat}\naudit #{audit_id}"
     )
     return {
         "halted": broker.halted,
         "resumed": False,
         "open_positions": opened,
+        "flat_requested": bool(flat),
+        "flat_result": flat_result,
         "audit_id": audit_id,
         "telegram": tg,
     }
@@ -4727,12 +4857,27 @@ async def paper_resume(request: Request):
     broker.halted = False
     risk.halted = False
     risk.trigger_reasons = []
+    # Clearing the flag was not enough: the daily/weekly/streak inputs are
+    # recomputed from the retained exit events on every scan, so the same three
+    # closed stops that armed the switch re-armed it before the next order. The
+    # operator's decision now moves the window start forward.
+    risk.resumed_at = time.time()
     broker.last_error = None
     broker.save()
     log.warning("paper trading resumed by API request (was halted=%s)", was)
     audit_id = audit("paper.resume", detail={"was_halted": was}, request=request)
-    tg = await notify.send(f"✅ Nobi: kill switch cleared (was halted={was})\naudit #{audit_id}")
-    return {"halted": False, "resumed": was, "audit_id": audit_id, "telegram": tg}
+    tg = await notify.send(
+        f"✅ Nobi: kill switch cleared (was halted={was})\n"
+        f"risk windows restart from {datetime.fromtimestamp(risk.resumed_at, UTC).isoformat()}\n"
+        f"audit #{audit_id}"
+    )
+    return {
+        "halted": False,
+        "resumed": was,
+        "resumed_at": datetime.fromtimestamp(risk.resumed_at, UTC).isoformat(),
+        "audit_id": audit_id,
+        "telegram": tg,
+    }
 
 
 # ---------------- Execution mode: auto / semi / manual ----------------
@@ -5921,117 +6066,16 @@ async def coin_logo(coin_id: str):
 
 # ---------------- Static Frontend Hosting ----------------
 REPO_ROOT = Path(__file__).resolve().parent.parent
-#: One build attempt per process, and one warning per process — not one per request.
-_build_attempted = False
-_stale_page_logged = False
 if (REPO_ROOT / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(REPO_ROOT / "assets")), name="assets")
-
-
-def _page_is_stale() -> bool:
-    """Is the inlined build older than the markup or the stylesheets?"""
-    standalone = REPO_ROOT / "nobitex-mobile.html"
-    markup = [REPO_ROOT / "index.html", REPO_ROOT / "nbx-core.js", REPO_ROOT / "nbx-app.js"]
-    css = sorted((REPO_ROOT / "assets" / "css").glob("*.css"))
-    newest = max((p.stat().st_mtime for p in [*markup, *css] if p.exists()), default=0)
-    return (not standalone.exists()) or standalone.stat().st_mtime < newest
-
-
-def _build_page_once() -> None:
-    """Rebuild the inlined page **outside** the request path.
-
-    The old code rebuilt on demand while answering `GET /`, which meant a
-    request could run `npm run css` (up to 60 s) and `build_standalone.py`.
-    `uvicorn --workers 1` serves every other request from the same event loop,
-    so one visitor with a stale checkout froze the whole dashboard — the health
-    check included — for as long as the build took.
-
-    A page build is a deploy-time step, not a request-time one: CI already fails
-    a pull request whose `nobitex-mobile.html` is behind (`git diff --exit-code`
-    in the `js` job). This function exists only for a source checkout that asks
-    for the old behaviour with `NBX_AUTOBUILD_PAGE=1`, and it runs at most once
-    per process, before the first request.
-    """
-    global _build_attempted
-    if _build_attempted or os.getenv("NBX_AUTOBUILD_PAGE", "0") != "1":
-        return
-    if not (REPO_ROOT / "scripts" / "build_standalone.py").exists():
-        return  # a deployed tree: nothing to build with
-    _build_attempted = True
-    import subprocess
-
-    css = sorted((REPO_ROOT / "assets" / "css").glob("*.css"))
-    markup = [REPO_ROOT / "index.html", REPO_ROOT / "nbx-core.js", REPO_ROOT / "nbx-app.js"]
-    # build_standalone.py refuses to inline a stylesheet older than the markup
-    # (classes added since the last CSS build would be missing), so rebuild the
-    # CSS first when the toolchain is present.
-    stylesheet_behind = bool(css) and any(
-        p.stat().st_mtime > max(c.stat().st_mtime for c in css) for p in markup if p.exists()
-    )
-    if stylesheet_behind and (REPO_ROOT / "node_modules" / ".bin" / "tailwindcss").exists():
-        try:
-            subprocess.run(
-                ["npm", "run", "css"],
-                cwd=str(REPO_ROOT),
-                check=True,
-                capture_output=True,
-                timeout=60,
-            )
-        except Exception as exc:  # report, then try the build anyway
-            log.warning("css build failed: %s", _short_proc_error(exc))
-    try:
-        subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "build_standalone.py")],
-            cwd=str(REPO_ROOT),
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-        log.info("inlined dashboard rebuilt (NBX_AUTOBUILD_PAGE=1)")
-    except Exception as exc:
-        log.warning(
-            "standalone build failed (%s); serving the previous build", _short_proc_error(exc)
-        )
-
-
-def _self_contained_page() -> Path:
-    """The dashboard as one file. Never built while answering a request.
-
-    `index.html` links `assets/css/*.css` and `nbx-*.js`. That is right for
-    development and wrong for every context that blocks subresources: a
-    sandboxed preview iframe, a phone opening the file from a download folder,
-    an air-gapped host. In those contexts the page arrives with no stylesheet
-    and no JavaScript at all — no charts, no data, just unstyled markup.
-
-    So `/` serves the inlined build that `npm run build` produced. When it is
-    missing or older than its sources, the last good build is served and the
-    reason is logged once — a stale-but-complete page beats a fresh-but-empty
-    one, and neither is worth freezing the event loop for.
-    `NBX_SERVE_INLINE=0` restores the plain file for anyone who wants to edit
-    and reload; `NBX_AUTOBUILD_PAGE=1` rebuilds once at startup instead.
-    """
-    standalone = REPO_ROOT / "nobitex-mobile.html"
-    if os.getenv("NBX_SERVE_INLINE", "1") == "0":
-        return REPO_ROOT / "index.html"
-    if _page_is_stale():
-        global _stale_page_logged
-        if not _stale_page_logged:
-            _stale_page_logged = True
-            log.warning(
-                "inlined dashboard is older than its sources; serving the previous "
-                "build. Run `npm run build` (or set NBX_AUTOBUILD_PAGE=1 to build "
-                "once at startup)."
-            )
-    return standalone if standalone.exists() else REPO_ROOT / "index.html"
 
 
 @app.get("/", include_in_schema=False)
 @app.get("/index.html", include_in_schema=False)
 async def serve_index():
-    # no-store on purpose: the dashboard is edited in place, and a browser that
-    # heuristically caches it can keep serving a build from before a tab existed.
+    # Serve the canonical responsive source directly; its CSS and JS are local assets.
     return FileResponse(
-        _self_contained_page(), headers={"Cache-Control": "no-store, must-revalidate"}
+        REPO_ROOT / "index.html", headers={"Cache-Control": "no-store, must-revalidate"}
     )
 
 
@@ -6070,11 +6114,5 @@ async def serve_nbx_alerts():
 @app.get("/manifest.json", include_in_schema=False)
 async def serve_manifest():
     return FileResponse(REPO_ROOT / "manifest.json", media_type="application/manifest+json")
-
-
-@app.get("/nobitex-mobile.html", include_in_schema=False)
-async def serve_mobile_html():
-    target = REPO_ROOT / "nobitex-mobile.html"
-    return FileResponse(target if target.exists() else REPO_ROOT / "index.html")
 
 
