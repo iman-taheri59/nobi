@@ -96,7 +96,7 @@ async function run(file, lang) {
       execution_entry: null, execution_rr: null, min_rr: null });
     await w.refreshQueue();
     const unknownRow = d.querySelector('#queueFilteredList .qFilteredRow');
-    const unknownMetrics = Array.from(unknownRow.querySelectorAll('.grid > div .num')).map(el => el.textContent);
+    const unknownMetrics = Array.from(unknownRow.querySelectorAll('.grid > div > .num')).map(el => el.textContent);
     assert.equal(unknownMetrics.length, 4);
     assert.ok(unknownMetrics[0].includes('100'), 'plan entry falls back to the validated plan close');
     assert.deepEqual(unknownMetrics.slice(1), ['—', '—', '—'], 'missing execution numbers are em dashes, not fabricated zeros');
