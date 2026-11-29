@@ -47,5 +47,5 @@
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.3"
   },
-  "version": "2.5.9"
+  "version": "2.5.10"
 }
