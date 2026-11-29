@@ -2,6 +2,17 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 2.6.0
+
+_This release only makes the `extreme-fear` severe-veto threshold configurable; **the default behaviour changes not at all.** The bump from 2.5.10 to 2.6.0 is forced by the PATCH ceiling (10), not by a behaviour change — see the ceiling rule in [docs/releases.en.md](docs/releases.en.md)._
+
+- **`NBX_FNG_SEVERE_MAX` (default 15):** `extreme-fear` used to fire only on the hard-coded `fgi <= 15`; the same comparison now reads one setting (integer 0–100). The default 15 is exactly the 2.5.10 behaviour. Severe semantics are untouched: the 45 cap and the forced EXIT stay put; the setting only chooses how low fear must print for the market to count as broken — it never demotes the veto to a normal one (67 cap).
+- **Transparency in evidence:** `evidence.providers.fear_greed` now also reports `severe_max` (live/stale/unavailable), so the panel and the journal show which policy produced each veto.
+- **The FA cache key carries the threshold:** `cache_key` includes `f{FNG_SEVERE_MAX}`; tightening the setting never returns a result cached before the change (same rule the premium bucket already followed).
+- **A bad value is not fatal:** a warning in the log and a fall back to the default 15 (the `NBX_RISK_K`/`NBX_RR_LEVELS` rule). `parse_fng_severe_max()` is pure and tested separately.
+- **Why:** the Fear & Greed index has been ≤15 since 2026-11-16 and every signal shown is EXIT (production snapshot 2026-11-29 via Status: out of 3,746 rows in the last 24h only 4 were LONG). The evidence at hand does not support profitable LONGs in this window (all shadow arms are negative on the 24h mean), so today's veto reports the market truth; the problem was only that the policy was invisible and unmeasurable — there was no way to ask “what if it were 10?”. This release makes that possible, without guessing and without a hidden behaviour change.
+- **Deploy note:** the deploy sudoers rules for `v2.6.0` ship in this release; `/etc/sudoers.d/nobi-deploy` still has to be installed on the box by hand, or Deploy stops loudly before touching the machine. With the variable unset on the box, behaviour is byte-for-byte that of 2.5.10 — meaning this release does not by itself “bring the panel back”. That is an operational decision made separately, with holdout evidence.
+
 ## 2.5.10
 
 _This release only bumps the Python runtime dependencies and the dev toolchain — no change to the trading logic, scoring, gates, universe or the UI._

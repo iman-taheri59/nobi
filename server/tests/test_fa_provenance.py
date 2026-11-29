@@ -106,3 +106,47 @@ def test_mapped_provider_failure_without_a_static_profile_is_unavailable(isolate
     assert result.evidence["profile"] == "unavailable"
     assert result.fresh is False
     assert result.evidence["providers"]["coingecko"]["status"] == "failed"
+
+
+def test_parse_fng_severe_max_accepts_ints_and_rejects_garbage():
+    assert fa_engine.parse_fng_severe_max(None) == 15
+    assert fa_engine.parse_fng_severe_max("") == 15
+    assert fa_engine.parse_fng_severe_max("   ") == 15
+    assert fa_engine.parse_fng_severe_max(" 0 ") == 0
+    assert fa_engine.parse_fng_severe_max("20") == 20
+    assert fa_engine.parse_fng_severe_max("100") == 100
+    for bad in ("abc", "15.5", "-1", "101", "nan"):
+        with pytest.raises(ValueError):
+            fa_engine.parse_fng_severe_max(bad)
+
+
+def test_extreme_fear_veto_respects_the_configured_severe_max(isolated_fa, monkeypatch):
+    eng, _ = isolated_fa
+
+    async def fng12():
+        return {"fg_value": 12}
+
+    eng._listen_prices = fng12
+
+    monkeypatch.setattr(fa_engine, "FNG_SEVERE_MAX", 15)
+    tight = run(eng.score("BTC"))
+    assert "extreme-fear" in tight.vetoes
+    assert tight.evidence["providers"]["fear_greed"]["severe_max"] == 15
+
+    monkeypatch.setattr(fa_engine, "FNG_SEVERE_MAX", 10)
+    loose = run(eng.score("BTC"))
+    assert "extreme-fear" not in loose.vetoes
+    assert loose.evidence["providers"]["fear_greed"]["severe_max"] == 10
+
+
+def test_unavailable_fear_greed_reports_the_severe_max(isolated_fa):
+    eng, _ = isolated_fa
+
+    async def unavailable():
+        return None
+
+    eng._listen_prices = unavailable
+    result = run(eng.score("BTC"))
+    assert result.evidence["providers"]["fear_greed"]["status"] == "unavailable"
+    assert result.evidence["providers"]["fear_greed"]["severe_max"] == fa_engine.FNG_SEVERE_MAX
+    assert "extreme-fear" not in result.vetoes

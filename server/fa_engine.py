@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -72,6 +73,36 @@ VETO_CACHE: dict[str, tuple[float, list[str]]] = {}
 # single global value, so fetching them once per symbol is wasteful (and got
 # us rate-limited by CoinGecko in testing).
 _LLAMA_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "degraded": False}
+#: Fear & Greed at or below this value raises the `extreme-fear` severe veto.
+#: Default 15 reproduces the historical (fail-closed) behaviour; the operator
+#: may move it with `NBX_FNG_SEVERE_MAX` (0..100). This does not soften the
+#: veto — a severe veto still caps at `VETO_CAP_SEVERE` and forces EXIT — it
+#: only chooses where the market is considered broken enough to act as one.
+def parse_fng_severe_max(raw: str | None) -> int:
+    if raw is None or not raw.strip():
+        return 15
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError:
+        raise ValueError(f"NBX_FNG_SEVERE_MAX={raw!r} is not an integer") from None
+    if not 0 <= value <= 100:
+        raise ValueError(f"NBX_FNG_SEVERE_MAX={raw!r} must be between 0 and 100")
+    return value
+
+
+def _fng_severe_max_from_env() -> int:
+    """A bad value keeps the documented default and says so in the log — a
+    silently different veto would be worse than a loudly kept one (same rule
+    the live risk ladder and stop multiplier follow)."""
+    try:
+        return parse_fng_severe_max(os.getenv("NBX_FNG_SEVERE_MAX"))
+    except ValueError as exc:
+        log.warning("%s — keeping the default extreme-fear severe threshold 15", exc)
+        return 15
+
+
+FNG_SEVERE_MAX = _fng_severe_max_from_env()
+
 _FNG_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "degraded": False}
 SHARED_TTL_S = 60
 SHARED_STALE_TTL_S = 60 * 10  # stale data may degrade, never become timeless
@@ -211,7 +242,10 @@ class FAEngine:
         prem_bucket = "missing" if usdt_premium_dev is None else (
             1 if usdt_premium_dev > 0.04 else (-1 if usdt_premium_dev < -0.04 else 0)
         )
-        cache_key = f"{symbol.upper()}|p{prem_bucket}|d{int(nobil_depth_score)}"
+        # The extreme-fear veto fires on a threshold crossing, so the cache key
+        # has to carry it — a cached "clean" score must not survive a tightening
+        # of NBX_FNG_SEVERE_MAX either.
+        cache_key = f"{symbol.upper()}|p{prem_bucket}|d{int(nobil_depth_score)}|f{FNG_SEVERE_MAX}"
         if cache_key in FA_CACHE and (time.time() - FA_CACHE[cache_key][0]) < CACHE_TTL_S:
             cached_at, cached_res = FA_CACHE[cache_key]
             evidence = dict(cached_res.evidence)
@@ -369,11 +403,11 @@ class FAEngine:
             fg = await self._listen_prices()
             if not fg:
                 ev["fear_greed"] = None
-                ev["providers"]["fear_greed"] = {"status": "unavailable"}
+                ev["providers"]["fear_greed"] = {"status": "unavailable", "severe_max": FNG_SEVERE_MAX}
             else:
                 fgi = int(fg["fg_value"])
                 sen = 40 + (fgi / 100) * 40
-                if fgi <= 15:
+                if fgi <= FNG_SEVERE_MAX:
                     vetoes.append("extreme-fear")
                 elif fgi >= 85:
                     sen -= 10
@@ -382,6 +416,7 @@ class FAEngine:
                 ev["providers"]["fear_greed"] = {
                     "status": "stale-cache" if _FNG_CACHE.get("degraded") else "live",
                     "age_s": round(max(0.0, time.time() - float(_FNG_CACHE["ts"] or 0)), 1),
+                    "severe_max": FNG_SEVERE_MAX,
                 }
         except Exception as e:
             ev["fear_greed"] = None
