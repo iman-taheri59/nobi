@@ -5757,7 +5757,8 @@ function renderDynamic(){
   renderPerf();
   renderExecSeg(); renderQueue(); renderAudit(); updateTicket();
   loadExecMode();
-  loadAutoApprove(true);
+  // Auto-approval state is loaded when the desk tab is opened (and every 30 s
+  // while armed) — never as a third bootstrap read on every page refresh.
   renderRiskSizing(); renderPaperControl();
   refreshIcons();
 }
