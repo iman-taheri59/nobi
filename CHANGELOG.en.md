@@ -2,6 +2,10 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **Paper-only auto-approval of the desk approval queue — OFF by default (ADR-0060):** the queue card on the Manual Trading Desk gains a switch, «Queue auto-approval (paper only)». While armed, a server-side loop replays the desk's own selection (LONG, top 5 by composite, per-symbol execution mode `semi`) and routes each candidate through the exact function the Approve button calls (`/api/paper/order`, `source=QUEUE`): queue provenance/staleness, the drift guard at placement time, the ten broker gates and the per-candle idempotency key (`nobi-q-…`) all apply unchanged. An ambiguous submission is never auto-retried; every decision is journalled with actor `auto-approve`. There is no live path (the repo holds no Nobitex key and has no `POST /market/orders`); user-configurable condition filters are phase 2 and will be shadow-measured first. `GET/POST /api/auto/approve`, journal KV `auto_approve`, `NBX_AUTO_APPROVE_*` knobs. 14 new tests.
+
 ## 2.6.0
 
 _This release only makes the `extreme-fear` severe-veto threshold configurable; **the default behaviour changes not at all.** The bump from 2.5.10 to 2.6.0 is forced by the PATCH ceiling (10), not by a behaviour change — see the ceiling rule in [docs/releases.en.md](docs/releases.en.md)._

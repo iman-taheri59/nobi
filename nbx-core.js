@@ -1863,6 +1863,28 @@
       return r;
     }
 
+    async getAutoApprove() {
+      // Who presses the Approve button is server state, not a local variable:
+      // the auto-approval loop reads the same object this returns.
+      if (this.standaloneMobile) return null;
+      const r = await this.get(cfg.pythonApi + '/auto/approve', 1);
+      return r || null;
+    }
+
+    async postAutoApprove(body) {
+      // A control with consequences, so it is a POST; the server answers with
+      // the state that is now in force — the page renders that answer.
+      if (this.standaloneMobile) return { ok: false, standalone: true, error: 'no-server' };
+      const res = await fetch(cfg.pythonApi + '/auto/approve', {
+        method: 'POST',
+        headers: this._authHeaders(),
+        body: JSON.stringify(body || {}),
+      });
+      const r = await res.json();
+      if (!res.ok) throw new NBXError('DATA', (r && r.detail) || 'auto approve failed');
+      return r;
+    }
+
     async getJournalSummary(opts) {
       const o = opts || {}, qs = new URLSearchParams();
       qs.set('days', String(o.days || 90)); qs.set('limit', String(o.limit || 60));

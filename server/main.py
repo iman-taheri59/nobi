@@ -71,6 +71,8 @@ import signal_drift
 import signal_evidence_view
 import signal_intelligence
 from adaptive import AdaptiveError as AdaptiveRefusal
+from auto_approve import MAX_SCAN_AGE_CEILING_S
+from auto_approve import STORE as AUTO_APPROVE
 from backtest import SLIP_BPS, grid_search, run_and_save
 from benchmark import MIN_OBS as BENCH_MIN_OBS
 from benchmark import PERIODS_PER_YEAR
@@ -549,6 +551,7 @@ async def lifespan(_app: FastAPI):
         # loop reads the same mode the UI writes and places paper orders
         # through the same ten gates as an approved queue row.
         _supervise("auto-exec", _auto_loop()),
+        _supervise("auto-approve", _auto_approve_loop()),
         # `public:market-stats-all` keeps the board and the closed-market gate
         # current, and it is worth having with no position open. The socket used
         # to be started only from `tick_once`, which returns early when nothing
@@ -4403,9 +4406,7 @@ async def risk_state():
 
 
 # ---------------- Paper Trading (ADR-0009/0012/0013) ----------------
-@app.post("/api/paper/order", dependencies=[Depends(require_client)])
-async def paper_order(payload: dict):
-    body = payload or {}
+async def _paper_order_impl(body: dict) -> dict:
     queue_context = None
     if str(body.get("source") or "").upper() == "QUEUE":
         queue_context = _queue_order_context(body)
@@ -4494,6 +4495,11 @@ async def paper_order(payload: dict):
     except Exception as e:
         log.exception("paper order failed")
         return {"ok": False, "error": str(e), **provenance()}
+
+
+@app.post("/api/paper/order", dependencies=[Depends(require_client)])
+async def paper_order(payload: dict):
+    return await _paper_order_impl(payload or {})
 
 
 def _position_payload(pos) -> dict:
@@ -4917,6 +4923,50 @@ def _exec_mode_save() -> None:
     except Exception as e:  # the in-memory value is still right
         log.warning("exec mode save failed: %s", e)
 
+def _auto_approve_load() -> None:
+    if _AUTO_APPROVE_LOADED[0]:
+        return
+    if os.getenv("NBX_JOURNAL", "1") == "0":
+        _AUTO_APPROVE_LOADED[0] = True
+        return
+    try:
+        conn = signal_journal.connect()
+        try:
+            AUTO_APPROVE.load(signal_journal.get_meta(conn, "auto_approve", None))
+            _AUTO_APPROVE_LOADED[0] = True
+        finally:
+            conn.close()
+    except Exception as e:  # defaults are a safe fallback
+        log.warning("auto approve load failed: %s", e)
+
+
+def _auto_approve_save() -> None:
+    if os.getenv("NBX_JOURNAL", "1") == "0":
+        return
+    try:
+        conn = signal_journal.connect()
+        try:
+            signal_journal.set_meta(conn, "auto_approve", AUTO_APPROVE.to_json())
+        finally:
+            conn.close()
+    except Exception as e:  # the in-memory value is still right
+        log.warning("auto approve save failed: %s", e)
+
+
+_AUTO_APPROVE_LOADED = [False]
+AUTO_APPROVE_INTERVAL_S = max(5.0, float(os.getenv("NBX_AUTO_APPROVE_INTERVAL_S", "60")))
+AUTO_APPROVE_TF = (os.getenv("NBX_AUTO_APPROVE_TF", "15m") or "15m").strip()
+AUTO_APPROVE_COOLDOWN_S = max(0.0, float(os.getenv("NBX_AUTO_APPROVE_COOLDOWN_S", "1800")))
+_AUTO_APPROVE_LAST: dict[str, float] = {}
+_AUTO_APPROVE_STATE: dict[str, Any] = {
+    "last_tick_at": None,
+    "considered": 0,
+    "placed": 0,
+    "refused": 0,
+    "last_error": None,
+    "last_symbol": None,
+    "last_action": "off",
+}
 
 AUTO_INTERVAL_S = max(5.0, float(os.getenv("NBX_AUTO_INTERVAL_S", "60")))
 #: After any attempt (placed or refused) a symbol is left alone for this long.
@@ -5117,6 +5167,220 @@ async def _auto_loop() -> None:
                 source="task.auto-exec", exc=e, message="automatic execution tick failed"
             )
         await asyncio.sleep(min(15.0, AUTO_INTERVAL_S))
+
+
+async def auto_approve_tick(tf: str = "15m") -> dict:
+    """One pass over the approval queue, placing paper orders itself.
+
+    Selection mirrors the desk page: LONG signals for ``tf``, top 5 by
+    composite, per-symbol execution mode must still be ``semi`` (the queue
+    only ever showed those), and the auto switch must be ON for the symbol.
+    Every decision then goes through the exact path the Approve button
+    takes — ``_paper_order_impl`` with ``source="QUEUE"`` — so the drift
+    guard, the execution-plan guards and the per-candle idempotency key
+    apply unchanged. Nothing here bypasses a gate; it only presses the
+    button.
+    """
+    _auto_approve_load()
+    broker = get_broker(EQUITY, client, risk)
+    now = time.time()
+    trigger_state = broker.refresh_risk_triggers(now)
+    out: dict[str, Any] = {
+        "considered": 0, "placed": 0, "refused": [], "risk_triggers": trigger_state,
+        "armed": AUTO_APPROVE.armed(), "tf": tf,
+    }
+    if not AUTO_APPROVE.armed():
+        _AUTO_APPROVE_STATE.update({"last_tick_at": now, "last_action": "off"})
+        return out
+    pool = _cached.get("signals_by_tf", {}).get(tf) or {}
+    ranked = sorted(
+        (r for r in pool.values() if r and str(r.get("direction") or "").upper() == "LONG"),
+        key=lambda r: float(r.get("composite") or 0),
+        reverse=True,
+    )
+    candidates = [
+        r for r in ranked
+        if AUTO_APPROVE.mode_for(str(r.get("symbol") or "")) == "paper"
+        and EXEC_MODE.mode_for(str(r.get("symbol") or "")) == "semi"
+    ][:5]
+
+    for snap in candidates:
+        sym = str(snap.get("symbol") or "").upper()
+        out["considered"] += 1
+
+        def refuse(reason: str, _sym: str = sym, **extra: Any) -> None:
+            out["refused"].append({"symbol": _sym, "reason": reason, **extra})
+            audit(
+                "paper.order.auto-approve",
+                actor="auto-approve",
+                result="blocked",
+                detail={"symbol": _sym, "tf": tf, "reason": reason, **extra},
+            )
+
+        # Same gates the row shows, read before touching the order path.
+        current = _queue_context(sym, tf, "buy")
+        if not current.get("ok"):
+            refuse(str(current.get("error") or "queue-context-invalid"))
+            continue
+        scan_age = current.get("scan_age_s")
+        if isinstance(scan_age, (int, float)) and math.isfinite(scan_age) and scan_age > MAX_SCAN_AGE_CEILING_S:
+            refuse("scan-too-old", scan_age_s=round(float(scan_age), 1))
+            continue
+        if now - _AUTO_APPROVE_LAST.get(sym, 0.0) < AUTO_APPROVE_COOLDOWN_S:
+            # Same candle, already attempted: the per-candle idempotency key
+            # would refuse anyway; stay quiet instead of filling the audit.
+            continue
+        try:
+            has_open = any(
+                getattr(p, "symbol", None) == sym and getattr(p, "state", "OPEN") != "CLOSED"
+                for p in getattr(broker, "positions", {}).values()
+            )
+        except Exception:
+            has_open = False
+        if has_open:
+            # One position per market; the broker would refuse too, but the
+            # Approve button would have refused silently the same way.
+            continue
+        entry = _finite_pos_or_none(snap.get("lastClose"))
+        atr = _finite_pos_or_none((snap.get("risk") or {}).get("atr"))
+        if entry is None or atr is None:
+            refuse("queue-signal-values-invalid")
+            continue
+        eq, _start = _live_equity()
+        rate = await _fx(sym)
+        if rate is None:
+            refuse("no-fx-rate")
+            continue
+        equity_quote = usd(eq).to_irt(rate).amount
+        plan = risk.evaluate(sym, "buy", entry, atr, tf, equity_quote=equity_quote, preview=True)
+        if plan.blocked or not plan.size_quote or not plan.entry:
+            refuse(",".join(plan.warnings or []) or "no-size")
+            continue
+        _AUTO_APPROVE_LAST[sym] = now
+        body = {
+            "symbol": sym,
+            "side": "buy",
+            "size_quote": plan.size_quote,
+            "stop": plan.stop,
+            "tp1": plan.tp1,
+            "tp2": plan.tp2,
+            "source": "QUEUE",
+            "approval": {"tf": tf, "signal_key": current["signal_key"]},
+        }
+        resp = await _paper_order_impl(body)
+        if resp.get("ok") is True:
+            out["placed"] += 1
+            audit(
+                "paper.order.auto-approve",
+                actor="auto-approve",
+                result="ok",
+                detail={
+                    "symbol": sym,
+                    "tf": tf,
+                    "size_quote": plan.size_quote,
+                    "entry": plan.entry,
+                    "stop": plan.stop,
+                    "tp1": plan.tp1,
+                    "tp2": plan.tp2,
+                },
+            )
+        elif resp.get("outcome_unknown") or resp.get("network_error"):
+            # Never auto-retry an ambiguous submission — the human path locks
+            # the same way. The order may exist; inspect Orders.
+            refuse("submission-outcome-unknown")
+        else:
+            refuse(str(resp.get("error") or "rejected"))
+    _AUTO_APPROVE_STATE.update({
+        "last_tick_at": now,
+        "considered": _AUTO_APPROVE_STATE["considered"] + out["considered"],
+        "placed": _AUTO_APPROVE_STATE["placed"] + out["placed"],
+        "refused": _AUTO_APPROVE_STATE["refused"] + len(out["refused"]),
+        "last_error": (out["refused"][-1]["reason"] if out["refused"] else None),
+        "last_symbol": (out["refused"][-1]["symbol"] if out["refused"] else (candidates[0].get("symbol") if out["placed"] else None)),
+        "last_action": ("placed" if out["placed"] else ("refused" if out["refused"] else "idle")),
+    })
+    return out
+
+
+async def _auto_approve_loop() -> None:
+    """Keep a pulse; act only while the switch is on.
+
+    The loop is supervised like the mode executor so flipping the toggle takes
+    effect without a restart, and it does nothing at all while everything is
+    off.
+    """
+    _auto_approve_load()
+    while True:
+        try:
+            tf = AUTO_APPROVE_TF if AUTO_APPROVE_TF in queue_policy.TF_SECONDS else "15m"
+            armed = AUTO_APPROVE.armed()
+            last = _AUTO_APPROVE_STATE.get("last_tick_at") or 0.0
+            if armed and time.time() - last >= AUTO_APPROVE_INTERVAL_S:
+                res = await auto_approve_tick(tf)
+                if res["placed"] or res["refused"]:
+                    log.info("auto-approve: placed %d, refused %d", res["placed"], len(res["refused"]))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # one bad pass must not kill the loop
+            log.warning("auto approve tick failed: %s", e)
+            errorlog.capture(
+                source="task.auto-approve", exc=e, message="automatic queue approval tick failed"
+            )
+        await asyncio.sleep(min(15.0, AUTO_APPROVE_INTERVAL_S))
+
+
+def _finite_pos_or_none(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return x if math.isfinite(x) and x > 0 else None
+
+
+def _auto_approve_payload() -> dict:
+    tf = AUTO_APPROVE_TF if AUTO_APPROVE_TF in queue_policy.TF_SECONDS else "15m"
+    return {
+        "default": AUTO_APPROVE.default,
+        "symbols": dict(AUTO_APPROVE.symbols),
+        "enabled": AUTO_APPROVE.armed(),
+        "enabled_at": AUTO_APPROVE.enabled_at,
+        "disabled_at": AUTO_APPROVE.disabled_at,
+        "tf": tf,
+        "interval_s": AUTO_APPROVE_INTERVAL_S,
+        "cooldown_s": AUTO_APPROVE_COOLDOWN_S,
+        "max_scan_age_s": MAX_SCAN_AGE_CEILING_S,
+        "stats": dict(_AUTO_APPROVE_STATE),
+    }
+
+
+@app.get("/api/auto/approve")
+async def auto_approve_get():
+    """Is the queue auto-approval armed? Read from the switch it acts on."""
+    _auto_approve_load()
+    return {"ok": True, **_auto_approve_payload(), **provenance()}
+
+
+@app.post("/api/auto/approve", dependencies=[Depends(require_client)])
+async def auto_approve_set(payload: dict, request: Request):
+    """Flip the switch. This is a control with consequences, so it is audited."""
+    body = payload or {}
+    _auto_approve_load()
+    now = time.time()
+    try:
+        if "symbol" in body and body.get("symbol"):
+            sym = str(body["symbol"]).upper()
+            m = AUTO_APPROVE.set_symbol(sym, body.get("mode"), now=now)
+            _auto_approve_save()
+            audit("auto.approve.symbol", detail={"symbol": sym, "mode": m or "inherit"}, request=request)
+        elif "mode" in body:
+            m = AUTO_APPROVE.set_default(str(body["mode"]), now=now)
+            _auto_approve_save()
+            audit("auto.approve.default", detail={"default": m}, request=request)
+        else:
+            return {"ok": False, "error": "mode or symbol required"}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **_auto_approve_payload(), **provenance()}
 
 
 def _exec_mode_payload() -> dict:
