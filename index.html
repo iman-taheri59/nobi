@@ -907,6 +907,19 @@
           </div>
           <div id="queueTimeframe" class="text-[11px] text-zinc-400 mb-2"></div>
           <div id="queueDiagnostics" class="text-[11px] leading-5 text-zinc-500 mb-3" style="overflow-wrap:anywhere" aria-live="polite"></div>
+          <!-- 2.6.x — paper-only auto-approval switch for this queue. Server-enforced; OFF by default. -->
+          <div id="autoApproveRow" class="hidden mb-3 rounded-xl border border-white/10 bg-white/[.03] px-3.5 py-2.5 flex flex-wrap items-center gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="text-[11px] sm:text-xs font-bold text-zinc-200" data-i18n="dk.autoAppTitle"></div>
+                <span id="autoApproveBadge" class="chip text-[9px] text-zinc-400 border-white/10"></span>
+              </div>
+              <div id="autoApproveNote" class="text-[10px] leading-5 text-zinc-500 mt-0.5"></div>
+            </div>
+            <button id="autoApproveSwitch" type="button" role="switch" aria-checked="false" aria-label="auto approve" class="relative inline-flex h-6 w-11 flex-none items-center rounded-full border border-white/15 bg-white/5 transition outline-none focus-visible:ring-2 focus-visible:ring-amber-300/50">
+              <span id="autoApproveKnob" class="inline-block h-4 w-4 translate-x-1 rounded-full bg-zinc-400 transition"></span>
+            </button>
+          </div>
           <div id="queueList" class="space-y-3"></div>
           <div id="queueFilteredSection" class="hidden mt-4 border-t border-white/10 pt-4" aria-live="polite">
             <div class="flex flex-wrap items-center gap-2 mb-2">
@@ -1870,7 +1883,7 @@ const T = {
     'dk.semiD':'ربات پلن می‌سازد، اجرا فقط با تأیید شما در صف پایین انجام می‌شود.',
     'dk.manualD':'هیچ سفارشی خودکار صادر نمی‌شود؛ فقط سفارش‌های دستی فرم پایین.',
     'dk.blockedD':'نمادهای دارای وتو یا مسدودسازی، در هیچ حالتی اجرا نمی‌شوند.',
-    'dk.queue':'صف تأیید','dk.queueSub':'پیشنهادها پس از پایان مهلت خودکار باطل می‌شوند','dk.filteredTitle':'کاندیداهای فیلترشده (غیرقابل‌تأیید)','dk.filteredState':'فیلترشده','dk.filteredNote':'این‌ها سیگنال LONG بودند، اما پیش‌نمایش اجرای سرور آن‌ها را قابل‌اجرا ندانست. هیچ سفارشی ارسال نشده است؛ این بخش فقط تشخیص است و دکمهٔ تأیید/ارسال ندارد.','dk.filteredPlanEntry':'قیمت پلن','dk.filteredExecEntry':'قیمت اجرا','dk.filteredRR':'R:TP2 اجرا','dk.filteredMinRR':'حداقل R:R','dk.filteredReason':'علت','dk.filteredExpiry':'انقضا','dk.filteredTTL':'مهلت باقی‌مانده','dk.filteredExpired':'منقضی','dk.filteredStale':'پیش‌نمایش کهنه؛ اسکن بعدی دوباره می‌خواند','ob.unavailable':'دفتر سفارش در دسترس نیست','dk.price':'قیمت ورود','dk.amount':'حجم','dk.notional':'ارزش معامله','dk.riskAmt':'مبلغ ریسک','dk.riskPct':'ریسک/سرمایه','dk.audit':'ردپای حسابرسی','dk.actor':'عامل','dk.action':'اقدام','dk.detail':'جزئیات',
+    'dk.queue':'صف تأیید','dk.queueSub':'پیشنهادها پس از پایان مهلت خودکار باطل می‌شوند','dk.autoAppTitle':'تأیید خودکار صف (فقط paper)','dk.autoAppOff':'خاموش: هیچ سیگنالی بدون فشار دکمهٔ شما سفارش‌گذاری نمی‌شود.','dk.autoAppOn':'روشن: سیگنال‌های واجد شرایط صف — با همان گیت‌های ریسک، مهلت‌ها و کلید ضدتکرارِ دکمهٔ تأیید — خودکار paper سفارش‌گذاری می‌شوند.','dk.autoAppSuffix':'هر ثبت با منبع «auto-approve» در این ردپای حسابرسی و دفتر سفارش‌های paper می‌آید. دکمهٔ تأیید دستی همچنان در دسترس است.','dk.autoAppLast':'آخرین رخداد:','dk.autoAppBadgeOn':'روشن','dk.autoAppBadgeOff':'خاموش','dk.autoAppFail':'سرور تغییر را نپذیرفت؛ حالت قبلی حفظ شد.','dk.autoAppToastOn':'تأیید خودکار صف روشن شد — فقط paper','dk.autoAppToastOff':'تأیید خودکار صف خاموش شد','dk.filteredTitle':'کاندیداهای فیلترشده (غیرقابل‌تأیید)','dk.filteredState':'فیلترشده','dk.filteredNote':'این‌ها سیگنال LONG بودند، اما پیش‌نمایش اجرای سرور آن‌ها را قابل‌اجرا ندانست. هیچ سفارشی ارسال نشده است؛ این بخش فقط تشخیص است و دکمهٔ تأیید/ارسال ندارد.','dk.filteredPlanEntry':'قیمت پلن','dk.filteredExecEntry':'قیمت اجرا','dk.filteredRR':'R:TP2 اجرا','dk.filteredMinRR':'حداقل R:R','dk.filteredReason':'علت','dk.filteredExpiry':'انقضا','dk.filteredTTL':'مهلت باقی‌مانده','dk.filteredExpired':'منقضی','dk.filteredStale':'پیش‌نمایش کهنه؛ اسکن بعدی دوباره می‌خواند','ob.unavailable':'دفتر سفارش در دسترس نیست','dk.price':'قیمت ورود','dk.amount':'حجم','dk.notional':'ارزش معامله','dk.riskAmt':'مبلغ ریسک','dk.riskPct':'ریسک/سرمایه','dk.audit':'ردپای حسابرسی','dk.actor':'عامل','dk.action':'اقدام','dk.detail':'جزئیات',
     'dk.approve':'تأیید و ارسال','dk.reject':'رد','dk.expired':'منقضی',
     'dk.ok':'حد مجاز — انطباق با سقف‌های ریسک','dk.warn1':'ریسک هر معامله از سقف {p}٪ بیشتر است','dk.warn2':'نامینال این سفارش از سقف {p}٪ عبور می‌کند (سقف تک‌سفارش؛ نه تجمع نماد)','dk.warn3':'نسبت R:TP کمتر از {r} است — سودآوری مشکوک','dk.needInput':'قیمت، حجم و حد ضرر را پر کنید','dk.limitsUnknown':'سقف‌های ریسک از سرور نرسیده — این عددها بررسی نشده‌اند',
     'dk.stop':'قیمت استاپ',
@@ -2189,7 +2202,7 @@ const T = {
     'dk.semiD':'The bot builds the plan; execution happens only after your approval in the queue below.',
     'dk.manualD':'No orders are placed automatically; only manual orders from the form below.',
     'dk.blockedD':'Symbols with a veto or block are never executed in any mode.',
-    'dk.queue':'Approval queue','dk.queueSub':'Proposals auto-expire when their TTL elapses','dk.filteredTitle':'Filtered candidates (not approvable)','dk.filteredState':'Filtered','dk.filteredNote':'These were LONG signals, but the server execution preview found them not executable. No order was submitted; this section is diagnostic only and has no approve/send button.','dk.filteredPlanEntry':'Plan entry','dk.filteredExecEntry':'Execution entry','dk.filteredRR':'Execution R:TP2','dk.filteredMinRR':'Minimum R:R','dk.filteredReason':'Reason','dk.filteredExpiry':'Expires','dk.filteredTTL':'Time left','dk.filteredExpired':'Expired','dk.filteredStale':'Preview stale; the next scan reads it again','ob.unavailable':'Order book unavailable','dk.price':'Entry price','dk.amount':'Size','dk.notional':'Notional','dk.riskAmt':'Risk amount','dk.riskPct':'Risk/equity','dk.audit':'Audit trail','dk.actor':'Actor','dk.action':'Action','dk.detail':'Details',
+    'dk.queue':'Approval queue','dk.queueSub':'Proposals auto-expire when their TTL elapses','dk.autoAppTitle':'Queue auto-approval (paper only)','dk.autoAppOff':'OFF: nothing is ordered without your Approve press.','dk.autoAppOn':'ON: qualifying rows in this queue are paper-ordered automatically — same risk gates, TTL and the same anti-duplicate key as the Approve button.','dk.autoAppSuffix':'Every fill is journalled with source “auto-approve” here and in the paper order book. The manual Approve button stays available.','dk.autoAppLast':'Last:','dk.autoAppBadgeOn':'ON','dk.autoAppBadgeOff':'OFF','dk.autoAppFail':'The server declined the change; previous state kept.','dk.autoAppToastOn':'Queue auto-approval ON — paper only','dk.autoAppToastOff':'Queue auto-approval OFF','dk.filteredTitle':'Filtered candidates (not approvable)','dk.filteredState':'Filtered','dk.filteredNote':'These were LONG signals, but the server execution preview found them not executable. No order was submitted; this section is diagnostic only and has no approve/send button.','dk.filteredPlanEntry':'Plan entry','dk.filteredExecEntry':'Execution entry','dk.filteredRR':'Execution R:TP2','dk.filteredMinRR':'Minimum R:R','dk.filteredReason':'Reason','dk.filteredExpiry':'Expires','dk.filteredTTL':'Time left','dk.filteredExpired':'Expired','dk.filteredStale':'Preview stale; the next scan reads it again','ob.unavailable':'Order book unavailable','dk.price':'Entry price','dk.amount':'Size','dk.notional':'Notional','dk.riskAmt':'Risk amount','dk.riskPct':'Risk/equity','dk.audit':'Audit trail','dk.actor':'Actor','dk.action':'Action','dk.detail':'Details',
     'dk.approve':'Approve & send','dk.reject':'Reject','dk.expired':'Expired',
     'dk.ok':'Within limits — risk caps satisfied','dk.warn1':'Per-trade risk exceeds the {p}% cap','dk.warn2':'This order nominal exceeds the {p}% cap; not cumulative symbol exposure','dk.warn3':'R:TP ratio below {r} — questionable payoff','dk.needInput':'Enter a price, a size and a stop','dk.limitsUnknown':'Risk caps have not arrived from the server — these numbers are unchecked',
     'dk.whatif':'If I take this trade','dk.heat':'Heat','dk.worstCase':'Worst case (stop)','dk.slots':'Position slots left',
@@ -2581,7 +2594,7 @@ document.querySelectorAll('.navbtn').forEach(btn=>{
     if(btn.dataset.tab==='performance' && !inited.perf){ inited.perf=true; pageRefreshAt.performance=tabNow; requestAnimationFrame(()=>setTimeout(async()=>{ await loadPerf(); drawCal(); loadBenchmark(); },30)); }
     else if(btn.dataset.tab==='performance' && inited.perf){ requestAnimationFrame(()=>setTimeout(()=>{ if(!bmState) loadBenchmark(); pageRefreshTick(false); },30)); }
     if(btn.dataset.tab==='desk') pageRefreshAt.desk=tabNow;
-    if(btn.dataset.tab==='desk'){ requestAnimationFrame(()=>setTimeout(()=>{ runBookAlloc(false); loadExecMode(true).then(()=>refreshQueue()); },60)); }
+    if(btn.dataset.tab==='desk'){ requestAnimationFrame(()=>setTimeout(()=>{ runBookAlloc(false); loadExecMode(true).then(()=>refreshQueue()); loadAutoApprove(true); },60)); }
     if(btn.dataset.tab==='overview'){ requestAnimationFrame(()=>setTimeout(()=>{ loadMarketOverview(); },60)); }
     if(btn.dataset.tab==='intelligence') pageRefreshAt.intelligence=tabNow;
     if(btn.dataset.tab==='intelligence'){ requestAnimationFrame(()=>setTimeout(loadSignalIntelligence,30)); }
@@ -5744,6 +5757,8 @@ function renderDynamic(){
   renderPerf();
   renderExecSeg(); renderQueue(); renderAudit(); updateTicket();
   loadExecMode();
+  // Auto-approval state is loaded when the desk tab is opened (and every 30 s
+  // while armed) — never as a third bootstrap read on every page refresh.
   renderRiskSizing(); renderPaperControl();
   refreshIcons();
 }
@@ -5916,6 +5931,85 @@ async function loadExecMode(silent){
 // The executor's counters move on their own; refreshing them does not need a
 // queue rebuild (which would re-ask /api/risk/plan for five symbols).
 setInterval(()=>{ if(execMode==='auto' || Object.values(symMode).includes('auto')) loadExecMode(true); }, 30000);
+/* 2.6.x — paper-only auto-approval of this queue. OFF by default; the
+ * server holds the switch and enforces it in `auto_approve_tick`, which goes
+ * through the exact same path as the Approve button (`/api/paper/order` with
+ * source=QUEUE). The browser only flips and renders it. */
+let autoApproveState = { loaded:false, error:'no-backend', enabled:false, stats:null, symbols:{} };
+let autoApproveTries = 0, autoApproveBusy = false;
+function renderAutoApprove(){
+  const row = byId('autoApproveRow'); if(!row) return;
+  row.classList.remove('hidden');
+  const on = !!autoApproveState.enabled;
+  const sw = byId('autoApproveSwitch');
+  sw.setAttribute('aria-checked', on ? 'true' : 'false');
+  sw.className = 'relative inline-flex h-6 w-11 flex-none items-center rounded-full border transition outline-none focus-visible:ring-2 focus-visible:ring-amber-300/50 '
+    + (on ? 'border-emerald-300/40 bg-emerald-400/20' : 'border-white/15 bg-white/5');
+  byId('autoApproveKnob').className = 'inline-block h-4 w-4 rounded-full transition '
+    + (on ? 'translate-x-6 bg-emerald-300' : 'translate-x-1 bg-zinc-400');
+  const badge = byId('autoApproveBadge');
+  badge.textContent = t(on ? 'dk.autoAppBadgeOn' : 'dk.autoAppBadgeOff');
+  badge.className = 'chip text-[9px] ' + (on ? 'text-emerald-300 border-emerald-300/30' : 'text-zinc-400 border-white/10');
+  let note = (autoApproveState.error === 'no-backend')
+    ? t('dk.modeNoServer')
+    : t(on ? 'dk.autoAppOn' : 'dk.autoAppOff') + ' ' + t('dk.autoAppSuffix');
+  const st = autoApproveState.stats;
+  if (on && st && st.last_action && st.last_action !== 'off') {
+    note += ` · ${t('dk.autoAppLast')} ${st.last_action}${st.last_symbol ? ' ' + st.last_symbol : ''} · placed ${fmtNum(st.placed || 0)}`;
+  }
+  byId('autoApproveNote').textContent = note;
+  sw.onclick = toggleAutoApprove;
+}
+async function loadAutoApprove(silent){
+  const api = window.NBX && NBX.core && NBX.core.api;
+  if (!api || !api.getAutoApprove) {
+    autoApproveState = { loaded:false, error:'no-backend', enabled:false, stats:null, symbols:{} };
+    renderAutoApprove();
+    if(autoApproveTries++ < 5) setTimeout(loadAutoApprove, 2000);
+    return;
+  }
+  try {
+    const r = await api.getAutoApprove();
+    if (!r || r.ok === false) autoApproveState = { loaded:true, error:'no-backend', enabled:false, stats:null, symbols:{} };
+    else autoApproveState = { loaded:true, error:null, enabled:!!r.enabled, stats:r.stats || null, symbols:r.symbols || {}, default:r.default || 'off' };
+  } catch(e) {
+    autoApproveState = { loaded:false, error:'no-backend', enabled:false, stats:null, symbols:{} };
+  }
+  if (autoApproveState.error && autoApproveTries++ < 5) setTimeout(loadAutoApprove, 2000);
+  else if(!autoApproveState.error) autoApproveTries = 0;
+  renderAutoApprove();
+}
+async function toggleAutoApprove(){
+  if (autoApproveBusy) return;
+  const api = window.NBX && NBX.core && NBX.core.api;
+  if (!api || !api.postAutoApprove) { toast(t('dk.tMode'), t('dk.modeNoServer'), 'err'); return; }
+  const next = autoApproveState.enabled ? 'off' : 'paper';
+  autoApproveBusy = true;
+  const prev = autoApproveState;
+  // Optimistic render; the server answer replaces it. On failure, roll back.
+  autoApproveState = { ...prev, enabled: next === 'paper' };
+  renderAutoApprove();
+  try {
+    const r = await api.postAutoApprove({ mode: next });
+    if (!r || r.ok === false) {
+      autoApproveState = prev; renderAutoApprove();
+      toast(t('dk.tMode'), (r && r.error) || t('dk.autoAppFail'), 'err');
+      return;
+    }
+    autoApproveState = { loaded:true, error:null, enabled:!!r.enabled, stats:r.stats || null, symbols:r.symbols || {}, default:r.default || 'off' };
+    const on = !!r.enabled;
+    audit.unshift({ t:new Date().toLocaleTimeString(dateLocale()), a:'human',
+      act:{fa: on ? 'تأیید خودکار صف paper روشن شد' : 'تأیید خودکار صف خاموش شد', en: on ? 'Queue auto-approval enabled (paper)' : 'Queue auto-approval disabled'},
+      sym:'—',
+      d:{fa: on ? 'ثبت خودکار فقط paper؛ همان گیت‌ها' : 'ثبت‌ها دوباره به دکمهٔ تأیید نیاز دارند', en: on ? 'Unattended ordering, paper only; same gates' : 'Orders need the Approve press again'} });
+    renderAutoApprove(); renderAudit();
+    toast(t('dk.autoAppTitle'), t(on ? 'dk.autoAppToastOn' : 'dk.autoAppToastOff'), on ? 'warn' : 'info');
+  } catch(e) {
+    autoApproveState = prev; renderAutoApprove();
+    toast(t('dk.tMode'), t('dk.autoAppFail'), 'err');
+  } finally { autoApproveBusy = false; }
+}
+setInterval(()=>{ if (autoApproveState.enabled) loadAutoApprove(true); }, 30000);
 async function setExecMode(m){
   const api = window.NBX && NBX.core && NBX.core.api;
   if(!api || !api.postExecMode){ toast(t('dk.tMode'), t('dk.modeNoServer'), 'err'); return; }
