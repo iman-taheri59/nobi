@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,11 +22,27 @@ def _valid_report(vulnerabilities: dict) -> dict:
 def _run(tmp_path: Path, vulnerabilities: dict) -> subprocess.CompletedProcess:
     report = tmp_path / "audit.json"
     report.write_text(json.dumps(_valid_report(vulnerabilities)), encoding="utf-8")
-    return subprocess.run([sys.executable, str(GATE), str(report)], capture_output=True, text=True, encoding="utf-8")
+    return subprocess.run([sys.executable, str(GATE), str(report)], capture_output=True, text=True,
+                          encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
 def _advisory(identifier: str) -> dict:
     return {"url": "https://github.com/advisories/" + identifier}
+
+
+def test_subprocess_output_is_utf8_with_non_utf8_parent(tmp_path, monkeypatch):
+    # Both helpers must override a legacy parent encoding for the child. Their
+    # parent explicitly decodes stdout as UTF-8; a child inheriting cp1252 emits
+    # the exception notice's em dash as 0x97 and breaks decoding on Windows.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    advisory = {"severity": "high", "via": [_advisory(EXCEPTED_HIGH)]}
+    critical = {"severity": "critical", "via": ["picomatch"]}
+    blocked = _run(tmp_path, {"picomatch": advisory, "consumer": critical})
+    assert blocked.returncode == 1
+    assert blocked.stdout is not None and "consumer (critical)" in blocked.stdout
+    allowed = _run_report(tmp_path, _valid_report({"picomatch": advisory}))
+    assert allowed.returncode == 0
+    assert allowed.stdout is not None and EXCEPTED_HIGH in allowed.stdout
 
 
 def test_direct_critical_blocks(tmp_path):
@@ -60,7 +77,8 @@ def _run_report(tmp_path: Path, report: object, *, failed: bool = True) -> subpr
     args = [sys.executable, str(GATE), str(path)]
     if failed:
         args.append("--audit-failed")
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8")
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
 def test_npm_error_is_never_a_clean_report(tmp_path):
