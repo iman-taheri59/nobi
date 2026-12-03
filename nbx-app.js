@@ -1596,7 +1596,8 @@
       if (btn) btn.disabled = false;
       authSay('bad', (r.data && r.data.detail) || inFa('auth.err.net'));
     };
-    setTimeout(() => $('setupToken').focus(), 30);
+    // The gate is visible now: focus synchronously so it cannot steal a later edit.
+    $('setupToken').focus();
   }
 
   function showAuthGate(state) {
@@ -1613,7 +1614,8 @@
       if (toReg) toReg.parentElement.style.display = register ? 'none' : '';
       authSay('info', '');
       const focus = $(register ? 'authCode' : 'authUser');
-      if (focus) setTimeout(() => focus.focus(), 30);
+      // Focus while switching modes, not after the user has started typing.
+      if (focus) focus.focus();
     }
     if (toReg) toReg.onclick = () => mode('register');
     if (back) back.onclick = () => mode('login');

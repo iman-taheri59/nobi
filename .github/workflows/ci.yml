@@ -215,6 +215,8 @@ jobs:
       - run: pip install -r server/requirements-dev.txt
       - run: npm ci --no-fund   # jsdom, for the smoke test
       - run: python -m playwright install --with-deps chromium
+      - name: auth focus does not interrupt form input
+        run: python scripts/auth_focus_test.py
       - name: authenticated mobile header layout regression
         run: python scripts/mobile_header_test.py
       - name: connection details do not cover navigation
