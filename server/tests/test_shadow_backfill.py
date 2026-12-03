@@ -53,8 +53,8 @@ def test_arms_rescored_and_seam_ignored(tmp_path):
     assert rep["arms"]["live"]["long"] == 2         # YIRT twice
     assert rep["arms"]["D_comp"]["long"] == 4       # + both XIRT rows
     assert rep["arms"]["D_comp"]["fwd"]["1h"]["n"] == 1 and rep["arms"]["D_comp"]["fwd"]["1h"]["mean_pct"] == 2.0
-    # k=3 bound: YIRT stop 1 % at k=2; MAE 0.5 % < 1.5 % -> would survive
-    assert rep["k3_bound"]["stopped_at_k2_H2"] == 1 and rep["k3_bound"]["would_survive_k3"] == 1
+    assert rep["k3_bound"]["available"] is False
+    assert rep["k3_bound"]["stopped_at_k2_H2"] is None
     md = sb.to_markdown(rep, "journal.db")
     assert "| D_comp | 4 |" in md
 
@@ -95,3 +95,109 @@ def test_day_filter_splits_iranian_week_without_mutating_rows():
     assert json.dumps(rows) == frozen
     with pytest.raises(SystemExit):
         sb.day_filter(rows, _Args(days="0,8"))
+
+
+def test_load_net_fee_when_present_and_legacy_when_absent(tmp_path):
+    path = _db(tmp_path)
+    old = sb.load(path, "15m")
+    assert next(r for r in old if r["id"] == 3)["outcomes"]["H2"]["r_net"] is None
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_outcomes ADD COLUMN r_net REAL")
+        conn.execute("UPDATE signal_outcomes SET r_net=-1.15 WHERE signal_id=3 AND horizon_key='H2'")
+    current = sb.load(path, "15m")
+    assert next(r for r in current if r["id"] == 3)["outcomes"]["H2"]["r_net"] == -1.15
+
+
+def test_shadow_cli_filters_unknown_irt_reports_counts_and_preserves_db(tmp_path, monkeypatch, capsys):
+    path = _db(tmp_path)
+    before = path.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["shadow_backfill.py", str(path), "--json"])
+    assert sb.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["rows"] == 3
+    assert report["price_contract_quality"] == {
+        "selected_rows_before_price_filter": 4, "excluded_irt_rows": 1,
+        "contracts_before_filter": [{"contract": "irt-toman-v2", "count": 3}, {"contract": None, "count": 1}],
+    }
+    assert report["arms"]["live"]["long"] == 1
+    assert report["k3_bound"]["stopped_at_k2_H2"] is None
+    assert path.read_bytes() == before
+
+
+def test_zero_eligible_rows_is_reported_without_division_error(tmp_path, monkeypatch, capsys):
+    path = _db(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET price_contract=NULL")
+    monkeypatch.setattr(sys, "argv", ["shadow_backfill.py", str(path)])
+    assert sb.main() == 0
+    out = capsys.readouterr().out
+    assert "excluded 4 IRT rows of 4" in out
+    assert "| live | 0 | — |" in out
+
+
+def test_price_filter_preserves_non_irt_null_separate_from_explicit_legacy():
+    rows = [
+        {"symbol": "BTCUSDT", "contract": None},
+        {"symbol": "BTCUSDT", "contract": "legacy"},
+        {"symbol": "XIRT", "contract": "legacy"},
+        {"symbol": "XIRT", "contract": "irt-toman-v2"},
+    ]
+    eligible, stats = sb.price_evidence_filter(rows)
+    assert eligible == [rows[0], rows[1], rows[3]]
+    assert stats["excluded_irt_rows"] == 1
+    assert eligible[0]["contract"] is None and eligible[1]["contract"] == "legacy"
+
+
+def test_price_filter_when_column_absent_never_qualifies_legacy_irt(tmp_path):
+    path = _db(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_log DROP COLUMN price_contract")
+    rows = sb.load(path, "15m")
+    eligible, quality = sb.price_evidence_filter(rows)
+    assert not eligible
+    assert quality["excluded_irt_rows"] == 4
+
+
+def test_non_irt_null_and_literal_legacy_never_join_series():
+    rows: list[dict] = [
+        {"symbol": "BTCUSDT", "contract": None, "ts": 1800000000, "entry": 100},
+        {"symbol": "BTCUSDT", "contract": "legacy", "ts": 1800003600, "entry": 101},
+    ]
+    sb.attach_forward_returns(rows)
+    assert rows[0]["fwd"]["1h"] is None
+
+
+def test_membership_precedes_contract_filter_and_unknown_is_visible():
+    rows = [{"cycle": 1, "symbol": f"S{i}IRT", "contract": None if i < 5 else "irt-toman-v2",
+             "direction": "LONG", "composite": 80, "score": 90, "fa_score": 50,
+             "liquidity_score": 50, "veto_severe": False, "diagnostics": {},
+             "fwd": {"1h": None, "4h": None, "24h": 1.0}} for i in range(40)]
+    # An incomplete second cycle includes one unclassified symbol.
+    rows.append({**rows[5], "cycle": 2, "symbol": "NEWUSDT", "contract": None})
+    eligible, quality = sb.price_evidence_filter(rows)
+    rep = sb.evaluate(eligible, membership_rows=rows)
+    assert quality["excluded_irt_rows"] == 5
+    assert rep["membership_quality"]["full_cycles_37_plus"] == 1
+    assert rep["membership_quality"]["unclassified_signal_rows"] == 1
+    assert rep["membership_quality"]["unclassified_symbols"] == 1
+    assert rep["arms"]["live"]["by_group"]["core"]["24h"]["n"] == 35
+    assert rep["arms"]["live"]["by_group"]["?"]["24h"]["n"] == 1
+    assert "unknown |" in sb.to_markdown(rep, "fixture")
+    assert "1.0 (n=1)" in sb.to_markdown(rep, "fixture")
+
+
+def test_no_full_cycle_reports_unknown_even_without_returns():
+    row = {"cycle": None, "symbol": "BTCUSDT", "direction": "LONG", "composite": 80,
+           "score": 90, "fa_score": 50, "liquidity_score": 50, "veto_severe": False,
+           "diagnostics": {}, "fwd": {"1h": None, "4h": None, "24h": None}}
+    rep = sb.evaluate([row])
+    assert rep["membership_quality"]["full_cycles_37_plus"] == 0
+    assert rep["membership_quality"]["unclassified_signal_rows"] == 1
+    assert rep["arms"]["live"]["by_group"]["?"]["24h"]["n"] == 0
+    assert "unknown |" in sb.to_markdown(rep, "fixture")
+
+
+def test_membership_markdown_insufficient_when_no_full_cycle():
+    rep = sb.evaluate([])
+    assert "INSUFFICIENT: no cycle" in sb.to_markdown(rep, "fixture")
+    assert rep["membership_quality"]["unclassified_reference_symbols"] == 0

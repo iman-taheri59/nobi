@@ -1,0 +1,11 @@
+CONTROL arm coverage: 3 eligible, 1 missing arms; A_live 2/2; B 2 selections; live records=2, missing=0.
+CONTROL endpoints & seams: 1h                            —                      —          +2.000% (n=1) ; non-live/void middle observation still rejects seam.
+CONTROL NULL counts: [{"contract": "<NULL>", "count": 1}, {"contract": null, "count": 1}]
+CONTROL cutoff: one clock read; both contract reports present; exit=0.
+FINDING IC population: all 60 rows NEUTRAL; only 30 have a score+return pair.
+  | live | 0 | 0.0% | — (n=0) | — (n=0) | — (n=0) | — (n=0) | — (n=0) | — (n=0) | 1.0 (n=30) | — (n=0) |
+  LONG selected=0; forward n=0; IC=1.0, n=30 (all scored directions).
+FINDING SQLite limit: 1000 selected LONGs with variable limit=999 -> 'too many SQL variables'
+FINDING error path: gate verdict BROKEN and injected per-contract status=7 -> "'str' object is not callable"
+KNOWN LIMITATION non-live anchor with live endpoint: 1h                            —                      —         +10.000% (n=1)
+Completed with synthetic data only.

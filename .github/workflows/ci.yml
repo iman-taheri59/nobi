@@ -108,8 +108,8 @@ jobs:
         # the same window. At that point the only "fix" left is to uninstall the
         # toolchain, and a gate that cannot pass teaches people to ignore it.
         #
-        # So: the full report always goes in the log, and only an advisory that is
-        # high *and* not knowingly-unfixable fails the run. The exceptions live in
+        # So: the full report always goes in the log. Critical advisories always
+        # fail; high advisories fail unless explicitly documented as unfixable. The exceptions live in
         # the file below, with the reason and the version to re-check them at.
         # `npm audit fix` is still the first thing to try; it is what produced the
         # upgrade that got us from five advisories to this one.
@@ -118,7 +118,7 @@ jobs:
           if npm audit --audit-level=high --json > /tmp/audit.json; then
             echo "no unexcepted high advisory"
           else
-            python3 scripts/audit_gate.py /tmp/audit.json
+            python3 scripts/audit_gate.py /tmp/audit.json --audit-failed
           fi
       - run: pip install -r server/requirements.txt
       - name: eslint (bundles and scripts)
