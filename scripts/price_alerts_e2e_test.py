@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -48,6 +49,8 @@ class Session:
     requests: list[dict[str, Any]] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    login_responses: list[int] = field(default_factory=list)
+    login_failed_requests: int = 0
 
     def close(self) -> None:
         self.context.close()
@@ -143,6 +146,41 @@ def alert_events(path: Path) -> list[dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
+def login_diagnostics(session: Session) -> dict[str, Any]:
+    """Report browser state without logging credentials, cookies or bodies."""
+    diagnostic: dict[str, Any] = {
+        "role": session.role,
+        "login_posts": sum(r["method"] == "POST" and r["path"] == "/api/auth/login"
+                           for r in session.requests),
+        "login_response_statuses": session.login_responses,
+        "login_failed_requests": session.login_failed_requests,
+        "page_errors": len(session.errors),
+    }
+    try:
+        diagnostic["page"] = session.page.evaluate("""expected => {
+          const user = document.querySelector('#authUser');
+          const pass = document.querySelector('#authPass');
+          const gate = document.querySelector('#authGate');
+          const button = document.querySelector('#authLoginBtn');
+          const message = document.querySelector('#authMsg');
+          return {
+            ready_state: document.readyState,
+            path: location.pathname,
+            gate_hidden: gate ? gate.hidden : null,
+            user_matches_fixture: user ? user.value === expected.user : null,
+            password_matches_fixture: pass ? pass.value === expected.password : null,
+            user_valid: user ? user.validity.valid : null,
+            password_valid: pass ? pass.validity.valid : null,
+            button_disabled: button ? button.disabled : null,
+            error_message_shown: message ? message.classList.contains('bad') : null,
+          };
+        }""", {"user": USERS[session.role], "password": PASSWORD})
+    except Exception:
+        # A closed or navigating page must not obscure the original failure.
+        diagnostic["page"] = "unavailable"
+    return diagnostic
+
+
 def new_session(browser: Any, server: Server, role: str, report: dict[str, Any]) -> Session:
     context = browser.new_context(viewport={"width": 1280, "height": 900})
     context.add_init_script("window.setInterval = () => 0;")
@@ -155,6 +193,20 @@ def new_session(browser: Any, server: Server, role: str, report: dict[str, Any])
         "csrf": bool(request.headers.get("x-csrf-token")),
     }))
 
+    def is_login(request: Any) -> bool:
+        return request.method == "POST" and urlsplit(request.url).path == "/api/auth/login"
+
+    def login_response(response: Any) -> None:
+        if is_login(response.request):
+            session.login_responses.append(response.status)
+
+    def failed_request(request: Any) -> None:
+        if is_login(request):
+            session.login_failed_requests += 1
+
+    page.on("response", login_response)
+    page.on("requestfailed", failed_request)
+
     def guard(route: Any, request: Any) -> None:
         if request.url.startswith(server.base + "/"):
             route.continue_()
@@ -163,23 +215,30 @@ def new_session(browser: Any, server: Server, role: str, report: dict[str, Any])
             route.abort()
 
     page.route("**/*", guard)
-    page.goto(server.base + "/", wait_until="load")
-    page.locator("#authGate").wait_for(state="visible", timeout=20000)
-    page.locator("#authUser").fill(USERS[role])
-    page.locator("#authPass").fill(PASSWORD)
-    with page.expect_navigation(wait_until="load", timeout=30000):
-        page.locator("#authLoginBtn").click()
-    page.locator("#userChip").wait_for(state="visible")
-    page.wait_for_function("window.NBXAlerts && typeof NBXAlerts.open === 'function'")
-    page.evaluate("""
-      document.documentElement.lang = 'en';
-      document.documentElement.dir = 'ltr';
-      NBXAlerts.render();
-    """)
-    page.wait_for_load_state("networkidle", timeout=45000)
-    require(not session.errors,
-            f"{role}: real login and bundle load without JavaScript errors: {session.errors}", report)
-    return session
+    try:
+        page.goto(server.base + "/", wait_until="load")
+        page.locator("#authGate").wait_for(state="visible", timeout=20000)
+        page.locator("#authUser").fill(USERS[role])
+        page.locator("#authPass").fill(PASSWORD)
+        with page.expect_navigation(wait_until="load", timeout=30000):
+            page.locator("#authLoginBtn").click()
+        page.locator("#userChip").wait_for(state="visible")
+        page.wait_for_function("window.NBXAlerts && typeof NBXAlerts.open === 'function'")
+        page.evaluate("""
+          document.documentElement.lang = 'en';
+          document.documentElement.dir = 'ltr';
+          NBXAlerts.render();
+        """)
+        page.wait_for_load_state("networkidle", timeout=45000)
+        require(not session.errors,
+                f"{role}: real login and bundle load without JavaScript errors: {session.errors}", report)
+        return session
+    except Exception:
+        print("LOGIN_DIAGNOSTICS " + json.dumps(login_diagnostics(session), sort_keys=True),
+              file=sys.stderr, flush=True)
+        with suppress(Exception):  # preserve the original failure
+            context.close()
+        raise
 
 
 def open_alerts(session: Session) -> None:
