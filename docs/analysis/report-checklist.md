@@ -1,0 +1,11 @@
+# Analysis report checklist
+
+- [ ] Record contracts, select contract-specific sections and denominators, and exclude unknown-scale IRT; a mixed-contract aggregate is exploratory, not qualified contract evidence. SQL NULL and text contract labels must remain distinguishable.
+- [ ] Reject intervals with conflicting observed signal-log contract labels and report counts. Observed labels do not prove there was no unrecorded transition; signal labels do not prove outcome candle provenance. In `journal_diagnostic`, forward endpoints must additionally be positive-entry live and non-void; non-live and voided observations still contribute to seam detection.
+- [ ] For every arm and k, report selected LONGs, present/missing outcome records and live-LONG vs shadow-only composition. Report eligible rows without shadow arms and each observed arm's valid/missing/invalid verdict counts; A_live covers all eligible live LONGs, not only those with shadow verdicts. Never infer live outcome k or compare different cohorts as matched.
+- [ ] Use same-outcome paired gross/net and n for fee comparisons; missing values stay missing. Forward-return and IC denominators are per metric and horizon, not the selected LONG count.
+- [ ] Diagnostic aggregate and per-contract sections share one `--last-hours` cutoff and one SQLite read snapshot; a failed contract section must fail the report.
+
+The C_gate audit is live/non-void and independent of price filtering. Shadow membership is computed from the selected live/non-void positive-entry rows **before** the IRT price filter; >=37 recorded symbols defines a full cycle, not independent universe proof. Pump depth quantiles are independently loaded and can include future/out-of-window observations; optional paper slippage is separately sourced. Compare windows and denominators. Gross close-to-close returns and fee-adjusted outcome R are distinct metrics.
+
+Shadow JSON compatibility: `price_contract_quality.contracts_before_filter` is now a list of `{contract, count}` objects, not a string-keyed object, so that null and every literal string are lossless. Each arm also has `ic_n` with the paired score/return count per horizon. Consumers must account for the changed quality field.

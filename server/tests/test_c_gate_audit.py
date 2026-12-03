@@ -22,6 +22,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
     "journal_diagnostic_gate", ROOT / "scripts" / "journal_diagnostic.py")
@@ -61,7 +63,7 @@ def _insert(path: Path, rows: list[tuple[str, str, str]]) -> None:
                    features,source,origin,config_hash,created_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (base + i * 3600, symbol, "15m", "LONG", 70, 55, 50, 70.0, i, regime,
-             100.0, 95.0, 106.0, 110.0, 1.0, json.dumps(feats), "scan", "engine",
+             100.0, 95.0, 106.0, 110.0, 1.0, json.dumps(feats), "scan", "live",
              "h-test", base + i * 3600),
         )
     conn.commit()
@@ -144,11 +146,11 @@ def test_rows_without_an_arm_are_not_measured(tmp_path, capsys):
     conn = sqlite3.connect(path)
     conn.execute(
         """INSERT INTO signal_log(ts,symbol,timeframe,direction,regime,entry,stop,
-               tp1,tp2,atr,features,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               tp1,tp2,atr,features,created_at,origin)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (int(time.time()) - 3600, "BTCUSDT", "15m", "LONG", "risk-off",
          100.0, 95.0, 106.0, 110.0, 1.0, json.dumps({"market_regime": "risk-off"}),
-         int(time.time())),
+         int(time.time()), "live"),
     )
     conn.commit()
     conn.close()
@@ -156,3 +158,224 @@ def test_rows_without_an_arm_are_not_measured(tmp_path, capsys):
     body = _section(capsys, path)
     assert "verdict: NOT MEASURABLE" in body
     assert "predate ADR-0051" in body
+
+
+def test_market_regime_takes_precedence_over_ta_regime(tmp_path, capsys):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "risk-off", "NEUTRAL"), ("ETHUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET regime='passing'")
+    body = _section(capsys, path)
+    assert "regime risk-off" in body and "regime neutral" in body
+    assert "rows a blocking state should have removed       1" in body
+    assert "verdict: CONSISTENT" in body
+
+
+def test_missing_blocking_verdict_is_not_reported_as_success(tmp_path, capsys):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "risk-off", "NEUTRAL"), ("ETHUSDT", "risk-off", "NEUTRAL")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET features=json_remove(features, '$.shadow_arms.C_gate') WHERE symbol='ETHUSDT'")
+    body = _section(capsys, path)
+    assert "verdict: INCOMPLETE" in body
+    assert "verdict: CONSISTENT" not in body
+
+
+def test_unknown_ta_regime_does_not_prove_no_blocking_state(tmp_path, capsys):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "risk-off", "NEUTRAL"), ("ETHUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET regime='passing', features=json_remove(features, '$.market_regime') WHERE symbol='BTCUSDT'")
+    body = _section(capsys, path)
+    assert "verdict: INCOMPLETE" in body
+    assert "verdict: NO EVIDENCE" not in body
+
+
+def test_arm_net_uses_same_outcome_source_and_counts_missing(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "neutral", "LONG"), ("ETHUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_outcomes ADD COLUMN r_net REAL")
+        ids = [r[0] for r in conn.execute("SELECT id FROM signal_log ORDER BY id")]
+        # Live k is unknown; it must never replace or borrow from a shadow outcome.
+        conn.execute("INSERT INTO signal_outcomes(signal_id,horizon_key,r_multiple,hit_sl,r_net) VALUES(?, 'H1', 1.0, 0, NULL)", (ids[0],))
+        conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,hit_sl,r_net) VALUES(?, 'H1', 2, 4.0, 0, 3.0)", (ids[0],))
+        conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,hit_sl,r_net) VALUES(?, 'H1', 2, 2.0, 0, 1.5)", (ids[1],))
+        conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,hit_sl,r_net) VALUES(?, 'H1', 3, 3.0, 0, 2.5)", (ids[1],))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    out = capsys.readouterr().out
+    section = out.split("5) Shadow arms", 1)[1]
+    for name in ("A_live", "C_gate"):
+        lines = [line for line in section.splitlines() if line.strip().startswith(name)]
+        k2 = next(line for line in lines if " k2 " in line)
+        k3 = next(line for line in lines if " k3 " in line)
+        live = next(line for line in lines if " live-k-unknown " in line)
+        assert "gross=+3.000 (n=2)" in k2 and "net=+2.250 (n=2)" in k2
+        assert "gross=+3.000 (n=1)" in k3 and "net=+2.500 (n=1)" in k3
+        assert "gross=+1.000 (n=1)" in live and "net=— (n=0)" in live
+
+
+def test_arm_net_legacy_missing_columns_is_unavailable(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_shadow_outcomes DROP COLUMN r_net")
+        sid = conn.execute("SELECT id FROM signal_log").fetchone()[0]
+        conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,hit_sl) VALUES(?, 'H1', 2, 1.0, 0)", (sid,))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    section = capsys.readouterr().out.split("5) Shadow arms", 1)[1]
+    assert "— (n=0)" in section
+
+
+def test_price_contract_seams_and_legacy_irt_excluded(tmp_path, capsys, monkeypatch):
+    """No return spans mismatched labels; unknown IRT scale is never qualified."""
+    path = _db(tmp_path)
+    _insert(path, [(f"COIN{i}USDT", "neutral", "LONG") for i in range(10)])
+    examples = [
+        # symbol, time offset, entry, contract
+        ("BTCUSDT", 0, 1000, None), ("BTCUSDT", 3600, 100, "usdt-v1"),
+        ("ETHUSDT", 0, 100, "usdt-v1"), ("ETHUSDT", 3600, 102, "usdt-v1"),
+        ("XIRT", 0, 1000, None), ("XIRT", 3600, 100, "irt-toman-v2"),
+        ("YIRT", 0, 100, "irt-toman-v2"), ("YIRT", 3600, 101, "irt-toman-v2"),
+        ("SOLUSDT", 0, 100, None), ("SOLUSDT", 3600, 103, None),
+    ]
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_log ADD COLUMN price_contract TEXT")
+        ids = [x[0] for x in conn.execute("SELECT id FROM signal_log ORDER BY id")]
+        for sid, (symbol, offset, entry, contract) in zip(ids, examples, strict=True):
+            conn.execute("UPDATE signal_log SET symbol=?, ts=?, entry=?, price_contract=? WHERE id=?",
+                         (symbol, 1800000000 + offset, entry, contract, sid))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    out = capsys.readouterr().out
+    assert "excluded from forward-return anchors: 1 IRT rows" in out
+    assert "null=4" in out and '"irt-toman-v2"=3' in out and '"usdt-v1"=3' in out
+    section1 = out.split("1) forward return", 1)[1].split("2) Spearman", 1)[0]
+    one_hour = next(line for line in section1.splitlines() if line.startswith("1h"))
+    assert "+2.000% (n=3)" in one_hour
+    assert "-90.000%" not in out
+
+
+def test_pre_migration_db_has_no_qualified_irt_anchors(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)  # SCHEMA alone is pre-price_contract migration
+    _insert(path, [("XIRT", "neutral", "LONG"), ("XIRT", "neutral", "LONG")])
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    out = capsys.readouterr().out
+    assert "excluded from forward-return anchors: 2 IRT rows" in out
+    section1 = out.split("1) forward return", 1)[1].split("2) Spearman", 1)[0]
+    assert "(n=" not in section1
+
+
+def test_irt_unknown_outcomes_and_shadow_arms_excluded_but_gate_audit_kept(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [("XIRT", "risk-off", "NEUTRAL"), ("YIRT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_log ADD COLUMN price_contract TEXT")
+        conn.execute("UPDATE signal_log SET price_contract='irt-toman-v2' WHERE symbol='YIRT'")
+        for sid, symbol in conn.execute("SELECT id,symbol FROM signal_log").fetchall():
+            value = 10 if symbol == "XIRT" else 1
+            conn.execute("INSERT INTO signal_outcomes(signal_id,horizon_key,r_multiple,hit_sl) VALUES(?, 'H1', ?, 0)", (sid, value))
+            conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,hit_sl,r_net) VALUES(?, 'H1', 3, ?, 0, ?)", (sid, value, value-.2))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    out = capsys.readouterr().out
+    section3 = out.split("3) outcomes", 1)[1].split("3b)", 1)[0]
+    assert "excluded 1 outcome records" in section3 and "gross=+1.000" in section3
+    section3c = out.split("3c) C_gate", 1)[1].split("4)", 1)[0]
+    assert "regime risk-off" in section3c and "blocking state should have removed       1" in section3c
+    section5 = out.split("5) Shadow arms", 1)[1]
+    assert "ineligible IRT=1" in section5
+    assert "+10.000" not in section5 and "+9.800" not in section5
+    assert "+0.800 (n=1)" in section5
+
+
+def test_gate_excludes_voided_backfill_and_unknown_even_with_market_label(tmp_path, capsys):
+    path = _db(tmp_path)
+    _insert(path, [("AUSDT", "risk-off", "NEUTRAL"), ("BUSDT", "risk-off", "LONG"),
+                   ("CUSDT", "risk-off", "LONG"), ("DUSDT", "risk-off", "LONG"),
+                   ("EUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET voided_at=1 WHERE symbol='BUSDT'")
+        conn.execute("UPDATE signal_log SET origin='backfill' WHERE symbol='CUSDT'")
+        conn.execute("UPDATE signal_log SET origin=NULL WHERE symbol='DUSDT'")
+        # A missing market regime must remain unknown even when TA text matches a valid market state.
+        conn.execute("UPDATE signal_log SET regime='risk-off', features=json_remove(features,'$.market_regime') WHERE symbol='EUSDT'")
+    body = _section(capsys, path)
+    assert "voided=1" in body and "non-live/unknown-origin=2" in body
+    assert "backfill" in body and "<NULL>" in body
+    assert "regime not-recorded" in body and "verdict: INCOMPLETE" in body
+    assert "C_gate said LONG inside a blocking state       0" in body
+    assert "TA regime (display only" in body
+
+
+def test_arm_excludes_voided_and_nonlive_rows(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [(s, "neutral", "LONG") for s in ("AUSDT", "BUSDT", "CUSDT", "DUSDT")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET voided_at=1 WHERE symbol='BUSDT'")
+        conn.execute("UPDATE signal_log SET origin='backfill' WHERE symbol='CUSDT'")
+        conn.execute("UPDATE signal_log SET origin=NULL WHERE symbol='DUSDT'")
+        for sid, sym in conn.execute("SELECT id,symbol FROM signal_log").fetchall():
+            value = 1 if sym == 'AUSDT' else 99
+            conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,r_net) VALUES(?, 'H1',2,?,?)", (sid,value,value))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    section = capsys.readouterr().out.split("5) Shadow arms", 1)[1]
+    assert "voided=1" in section and "non-live/unknown-origin=2" in section
+    assert "gross=+1.000 (n=1)" in section and "+99.000" not in section
+
+
+def test_paired_means_and_counts():
+    stats = jd.r_summary([(1., .8, 0), (3., None, None), (2., .4, 1), (None, None, None)])
+    assert stats["gross_n"] == 3 and stats["gross"] == 2
+    assert stats["net_n"] == 2 and stats["net"] == pytest.approx(.6)
+    assert stats["paired_n"] == 2 and stats["paired_gross"] == 1.5
+    assert stats["paired_net"] == pytest.approx(.6) and stats["stop_n"] == 2
+    assert "paired gross=+1.500 net=+0.600 (n=2)" in jd.fmt_r_summary(stats)
+
+
+def test_actual_report_same_row_paired_means_all_sources(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [(f"C{i}USDT", "neutral", "LONG") for i in range(4)])
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE signal_outcomes ADD COLUMN r_net REAL")
+        ids = [r[0] for r in conn.execute("SELECT id FROM signal_log ORDER BY id")]
+        for sid, gross, net in zip(ids, (1., 3., 2., None), (.8, None, .4, None), strict=True):
+            conn.execute("INSERT INTO signal_outcomes(signal_id,horizon_key,r_multiple,r_net) VALUES(?, 'H1',?,?)", (sid,gross,net))
+            conn.execute("INSERT INTO signal_shadow_outcomes(signal_id,horizon_key,risk_k,r_multiple,r_net) VALUES(?, 'H1', 2, ?, ?)", (sid,gross,net))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    text = capsys.readouterr().out
+    outcome = text.split("3) outcomes", 1)[1].split("3b)", 1)[0]
+    arms = text.split("5) Shadow arms", 1)[1]
+    assert "gross=+2.000 (n=3) net=+0.600 (n=2) paired gross=+1.500 net=+0.600 (n=2)" in outcome
+    k2 = next(line for line in arms.splitlines() if line.strip().startswith("A_live") and " k2 " in line)
+    assert "gross=+2.000 (n=3) net=+0.600 (n=2) paired gross=+1.500 net=+0.600 (n=2)" in k2
+
+
+def test_gate_does_not_filter_by_price_or_price_contract(tmp_path, capsys):
+    path = _db(tmp_path)
+    _insert(path, [("XIRT", "risk-off", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE signal_log SET entry=0 WHERE symbol='XIRT'")
+    body = _section(capsys, path)
+    assert "rows a blocking state should have removed       1" in body
+    assert "verdict: BROKEN" in body
+
+
+def test_arm_k_unavailable_without_shadow_table(tmp_path, capsys, monkeypatch):
+    path = _db(tmp_path)
+    _insert(path, [("BTCUSDT", "neutral", "LONG")])
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE signal_shadow_outcomes")
+        sid = conn.execute("SELECT id FROM signal_log").fetchone()[0]
+        conn.execute("INSERT INTO signal_outcomes(signal_id,horizon_key,r_multiple) VALUES(?, 'H1', 5)", (sid,))
+    monkeypatch.setattr(sys, "argv", ["journal_diagnostic.py", str(path)])
+    jd.main()
+    section = capsys.readouterr().out.split("5) Shadow arms", 1)[1]
+    lines = [line for line in section.splitlines() if line.strip().startswith("A_live")]
+    assert "gross=— (n=0)" in next(line for line in lines if " k2 " in line)
+    assert "gross=+5.000 (n=1)" in next(line for line in lines if " live-k-unknown " in line)

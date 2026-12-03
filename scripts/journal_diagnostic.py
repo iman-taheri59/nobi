@@ -7,8 +7,7 @@ Answers "is the edge slow or wrong?" with the four views that mattered on
 1. forward return of the signal price series by engine label — separates
    "the market fell" from "our LONG picks were worse than the rest";
 2. Spearman IC of each score component against the 1h return;
-3. exit-reason mix per horizon and the stop-hit share under wider stops
-   (re-simulated from the recorded MAE, H1 only);
+3. exit-reason mix and independently counted and paired gross/net outcomes;
 4. per-symbol 1h return after LONG.
 
 Run it on a **copy**, never on the live file::
@@ -28,6 +27,31 @@ import sys
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path as _Path
+
+
+def r_summary(outcomes: list[tuple[float | None, float | None, int | None]]) -> dict:
+    """Gross/net and stop-rate denominators; paired fee comparison is same-row only."""
+    gross = [g for g, _, _ in outcomes if g is not None]
+    net = [n for _, n, _ in outcomes if n is not None]
+    paired = [(g, n) for g, n, _ in outcomes if g is not None and n is not None]
+    stops = [stop for _, _, stop in outcomes if stop in (0, 1)]
+    return {"gross": st.mean(gross) if gross else None, "gross_n": len(gross),
+            "net": st.mean(net) if net else None, "net_n": len(net),
+            "paired_gross": st.mean(g for g, _ in paired) if paired else None,
+            "paired_net": st.mean(n for _, n in paired) if paired else None,
+            "paired_n": len(paired),
+            "stop_pct": 100 * st.mean(stops) if stops else None, "stop_n": len(stops)}
+
+
+def fmt_r_summary(summary: dict) -> str:
+    def avg(key):
+        value = summary[key]
+        return f"{value:+.3f}" if value is not None else "—"
+    stop = f"{summary['stop_pct']:.1f}%" if summary["stop_pct"] is not None else "—"
+    return (f"gross={avg('gross')} (n={summary['gross_n']}) "
+            f"net={avg('net')} (n={summary['net_n']}) "
+            f"paired gross={avg('paired_gross')} net={avg('paired_net')} (n={summary['paired_n']}) "
+            f"stop={stop} (n={summary['stop_n']})")
 
 
 def spearman(xs: list[float], ys: list[float]) -> float | None:
@@ -141,7 +165,7 @@ def stop_slip_stats(orders: list[dict], *, since: float | None = None) -> dict:
     return {"n": len(pct), "legacy": legacy,
             "pct": {"mean": st.mean(pct) if pct else None, "median": q(pct, 0.5), "p90": q(pct, 0.9),
                     "worse_share": (sum(1 for x in pct if x > 0) / len(pct)) if pct else None},
-            "r": {"mean": st.mean(rr) if rr else None, "median": q(rr, 0.5), "p90": q(rr, 0.9)},
+            "r": {"n": len(rr), "mean": st.mean(rr) if rr else None, "median": q(rr, 0.5), "p90": q(rr, 0.9)},
             "by_reason": {k: {"n": len(v), "mean": st.mean(v)} for k, v in by_reason.items()}}
 
 
@@ -157,10 +181,10 @@ def print_stop_slip(orders: list[dict], since: int | None) -> None:
         return "—" if x is None else f"{x:+.{d}f}"
     print(f"  in % of stop:  mean {f(p['mean'])}  median {f(p['median'])}  p90 {f(p['p90'])}  "
           f"worse-than-stop share {100 * p['worse_share']:.0f}%")
-    print(f"  in R (entry→stop): mean {f(r['mean'])}  median {f(r['median'])}  p90 {f(r['p90'])}")
+    print(f"  in R (entry→stop): n={r['n']} mean {f(r['mean'])}  median {f(r['median'])}  p90 {f(r['p90'])}")
     for k, v in c["by_reason"].items():
         print(f"  {k:8s} n={v['n']:3d}  mean {v['mean']:+.3f}%")
-    print("  read: positive = filled past the stop (a 1 R plan lost 1+slip R); add mean R to every stop-rate × 1 R in sections 3/5 to see the realised cost.")
+    print("  positive = filled past the stop; paper slippage is separate and is not a measured correction to sections 3/5.")
 
 
 def print_paper_rejects(path: str, since: int | None) -> None:
@@ -207,13 +231,27 @@ def main() -> int:
     ap.add_argument("--tf", default="15m")
     ap.add_argument("--paper", help="copy of paper_state.json: adds section 6, rejects by reason × source (2.5.2, item 7)")
     args = ap.parse_args()
+    return report(args)
 
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+
+def report(args) -> int:
+    # One cutoff and one SQLite read snapshot across aggregate and all slices.
     since = parse_since(args.since)
     if args.last_hours is not None:
         horizon = int(datetime.now(UTC).timestamp() - args.last_hours * 3600)
         since = max(since or 0, horizon) or None
+    conn = sqlite3.connect(_Path(args.db).resolve().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN")
+        return _report(args, conn, since)
+    finally:
+        conn.close()
+
+
+def _report(args, conn, since, *, contract_slice=False, contract=None) -> int:
+    sys.path.insert(0, str(_Path(__file__).resolve().parent))
+    from price_contract_observations import from_connection, label
 
     where = ["timeframe = ?", "entry > 0"]
     params: list[object] = [args.tf]
@@ -225,14 +263,28 @@ def main() -> int:
         params.extend(args.hash)
     sel = " AND ".join(where)
 
+    # Pre-migration databases lack this column. Treat their IRT prices as
+    # unqualified rather than guessing their unit or changing the database.
+    signal_columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_log)")}
+    contract_expr = "price_contract" if "price_contract" in signal_columns else "NULL AS price_contract"
     rows = conn.execute(
         f"SELECT id, ts, symbol, direction, entry, stop, composite, ta_score, fa_score, liquidity_score,"
-        f" regime, rank_in_cycle, voided_at FROM signal_log WHERE {sel} ORDER BY symbol, ts", params
+        f" regime, rank_in_cycle, voided_at, {contract_expr} FROM signal_log WHERE {sel} ORDER BY symbol, ts", params
     ).fetchall()
+    all_selected_rows = rows
+    if contract_slice:
+        rows = [r for r in rows if r["price_contract"] == contract]
     if not rows:
-        print("no signals match", file=sys.stderr)
-        return 1
-    lo, hi = min(r["ts"] for r in rows), max(r["ts"] for r in rows)
+        gate_sel = " AND ".join(x for x in where if x != "entry > 0")
+        window_rows = conn.execute(f"SELECT ts, symbol FROM signal_log WHERE {gate_sel}", params).fetchall()
+        if not window_rows:
+            print("no signals match", file=sys.stderr)
+            return 1
+        # The gate audit does not need a usable price. Keep running even when
+        # every selected row lacks a positive entry.
+        lo, hi = min(r["ts"] for r in window_rows), max(r["ts"] for r in window_rows)
+    else:
+        lo, hi = min(r["ts"] for r in rows), max(r["ts"] for r in rows)
     # ADR-0052: say which side of the frozen holdout this run is on. The
     # cutoff lives in journal_meta; the report never moves it.
     _h = conn.execute("SELECT value FROM journal_meta WHERE key='holdout_cutoff'").fetchone()
@@ -247,35 +299,76 @@ def main() -> int:
     print(f"signals: {len(rows)}  range: {datetime.fromtimestamp(lo, UTC):%Y-%m-%d %H:%MZ} → "
           f"{datetime.fromtimestamp(hi, UTC):%Y-%m-%d %H:%MZ}  symbols: {len({r['symbol'] for r in rows})}")
 
-    # 1. forward return of the signal price series (every emitted row carries the close)
-    series: dict[str, dict[int, float]] = defaultdict(dict)
-    all_rows = conn.execute("SELECT ts, symbol, entry FROM signal_log WHERE timeframe=? AND entry>0", (args.tf,)).fetchall()
+    # 1. Reject observed contract seams. IRT evidence is
+    # eligible only under the current normalized contract, as in signal_evidence;
+    # NULL non-IRT contracts remain a distinct legacy cohort, not usdt-v1.
+    sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "server"))
+    from units import IRT_PRICE_CONTRACT
+
+    def eligible(r) -> bool:
+        return not r["symbol"].upper().endswith("IRT") or r["price_contract"] == IRT_PRICE_CONTRACT
+
+    series: dict[tuple[str, str | None], dict[int, float]] = defaultdict(dict)
+    all_rows = conn.execute(
+        f"SELECT ts, symbol, entry, {contract_expr} FROM signal_log "
+        "WHERE timeframe=? AND entry>0 AND origin='live' AND voided_at IS NULL", (args.tf,)
+    ).fetchall()
     for r in all_rows:
-        series[r["symbol"]][int(r["ts"])] = float(r["entry"])
+        if eligible(r):
+            series[(r["symbol"], r["price_contract"])][int(r["ts"])] = float(r["entry"])
 
-    def fwd(sym: str, ts: int, h: int) -> float | None:
-        p0, p1 = series[sym].get(ts), series[sym].get(ts + h)
-        return None if not (p0 and p1) else (p1 / p0 - 1) * 100
+    timeline = from_connection(conn, args.tf)
 
+    def fwd(r, h: int) -> float | None:
+        if not eligible(r):
+            return None
+        points = series[(r["symbol"], r["price_contract"])]
+        p0, p1 = float(r["entry"]), points.get(int(r["ts"]) + h)
+        if not (p0 and p1) or timeline.crosses(r["symbol"], r["price_contract"], int(r["ts"]), int(r["ts"]) + h):
+            return None
+        return (p1 / p0 - 1) * 100
+
+    contracts = sorted({r["price_contract"] for r in all_selected_rows if eligible(r)}, key=label)
+    if contract_slice:
+        print(f"\n=== Contract-specific report: {label(contract)} ===")
+    elif len(contracts) > 1:
+        print("\n=== EXPLORATORY MIXED-CONTRACT AGGREGATE, NOT QUALIFIED CONTRACT EVIDENCE; see contract-specific reports below ===")
+    excluded = sum(not eligible(r) for r in rows)
+    contract_counts = Counter(r["price_contract"] for r in rows)
+    print("\nprice_contract (selected signal rows, JSON labels): " + ", ".join(
+        f"{label(k)}={contract_counts[k]}" for k in sorted(contract_counts, key=label)))
+    print(f"  excluded from forward-return anchors: {excluded} IRT rows without {IRT_PRICE_CONTRACT}; "
+          "legacy non-IRT NULL is distinct; aggregate may mix contracts")
+    print("  forward returns require exact timestamp and matching symbol + price_contract; "
+          "endpoints must be positive-entry live and non-void; excluded/missing pairs are absent from each n")
+    anchors = [r for r in rows if r["voided_at"] is None and eligible(r)]
+    for h, horizon_label in ((3600, "1h"), (14400, "4h"), (86400, "24h")):
+        missing = sum(fwd(r, h) is None for r in anchors)
+        seam = sum(bool(series[(r["symbol"], r["price_contract"])].get(int(r["ts"]) + h))
+                   and timeline.crosses(r["symbol"], r["price_contract"], int(r["ts"]), int(r["ts"]) + h)
+                   for r in anchors)
+        print(f"  {horizon_label}: {missing} of {len(anchors)} eligible non-void anchors lack a usable endpoint; observed seam exclusions={seam}")
+    print("  seam checks use observed signal-log labels only, not unobserved transitions or outcome candle provenance")
+    print("  contract exclusions also apply to outcome and shadow-arm tables; gate audit is not price-filtered")
     print("\n1) forward return of the signal price series (close-to-close, no stop/TP)")
     print(f"{'horizon':8s} " + " ".join(f"{d:>22s}" for d in ("EXIT", "NEUTRAL", "LONG")))
     for h, lbl in ((3600, "1h"), (14400, "4h"), (86400, "24h")):
         cells = []
         for d in ("EXIT", "NEUTRAL", "LONG"):
-            v = [f for f in (fwd(r["symbol"], r["ts"], h) for r in rows if r["direction"] == d and not r["voided_at"]) if f is not None]
+            v = [f for f in (fwd(r, h) for r in rows if r["direction"] == d and r["voided_at"] is None) if f is not None]
             cells.append(f"{st.mean(v):+.3f}% (n={len(v)})" if v else "—")
         print(f"{lbl:8s} " + " ".join(f"{c:>22s}" for c in cells))
 
     # 2. IC per component (1h forward return, LONG rows)
     print("\n2) Spearman IC vs 1h forward return, LONG rows")
-    longs = [r for r in rows if r["direction"] == "LONG" and not r["voided_at"]]
-    pairs = [(r, fwd(r["symbol"], r["ts"], 3600)) for r in longs]
+    longs = [r for r in rows if r["direction"] == "LONG" and r["voided_at"] is None]
+    pairs = [(r, fwd(r, 3600)) for r in longs]
     pairs = [(r, f) for r, f in pairs if f is not None]
     for comp in ("ta_score", "fa_score", "liquidity_score", "composite"):
         xs = [float(r[comp]) for r, _ in pairs if r[comp] is not None]
         ys = [f for r, f in pairs if r[comp] is not None]
         ic = spearman(xs, ys)
-        print(f"  {comp:16s} IC={ic:+.3f}  n={len(xs)}" if ic is not None else f"  {comp:16s} n/a")
+        print(f"  {comp:16s} IC={ic:+.3f}  n={len(xs)}" if ic is not None else f"  {comp:16s} IC=n/a  n={len(xs)}")
     by_reg: dict[str, list[float]] = defaultdict(list)
     for r, f in pairs:
         by_reg[str(r["regime"])].append(f)
@@ -284,28 +377,26 @@ def main() -> int:
     # 3. outcomes
     ids = [r["id"] for r in longs]
     out_by: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    eligible_ids = {r["id"] for r in rows if eligible(r)}
+    all_eligible_ids = {r["id"] for r in all_selected_rows if eligible(r)}
+    excluded_outcomes = 0
     if ids:
         q = ("SELECT o.*, s.entry AS s_entry, s.stop AS s_stop FROM signal_outcomes o JOIN signal_log s ON s.id=o.signal_id "
              "WHERE o.signal_id IN ({})".format(",".join("?" * len(ids))))
         for o in conn.execute(q, ids):
-            out_by[o["horizon_key"]].append(o)
+            if o["signal_id"] in eligible_ids:
+                out_by[o["horizon_key"]].append(o)
+            else:
+                excluded_outcomes += 1
     print("\n3) outcomes per horizon (resolved LONG rows)")
+    print(f"  excluded {excluded_outcomes} outcome records from ineligible IRT signals")
     for hk in sorted(out_by):
         v = out_by[hk]
-        rs = [o["r_multiple"] for o in v if o["r_multiple"] is not None]
-        mix = Counter(o["exit_reason"] or "legacy" for o in v)
         keys = v[0].keys()
-        rn = [o["r_net"] for o in v if "r_net" in keys and o["r_net"] is not None]
-        net = f" R̄net={st.mean(rn):+.3f} (n={len(rn)})" if rn else " R̄net=— (no net-of-fee rows yet)"
-        print(f"  {hk}: n={len(v)} R̄={st.mean(rs):+.3f}{net} tp1={st.mean(o['hit_tp1'] or 0 for o in v):.2f} "
-              f"sl={st.mean(o['hit_sl'] or 0 for o in v):.2f} timeout={st.mean(o['timeout'] or 0 for o in v):.2f}  {dict(mix)}")
-    h1 = [o for o in out_by.get("H1", []) if o["mae_pct"] is not None and o["s_entry"] and o["s_stop"]]
-    if h1:
-        dists = [abs(o["s_entry"] - o["s_stop"]) / o["s_entry"] * 100 for o in h1]
-        print(f"  stop distance median {st.median(dists):.2f}% — H1 stop-hit share if stop were k×ATR (from recorded MAE):")
-        for k in (1.0, 1.5, 2.0, 3.0, 4.0):
-            hit = sum(1 for o, d in zip(h1, dists, strict=True) if o["mae_pct"] <= -(k * d / 2.0)) / len(h1)
-            print(f"    {k:.1f}×ATR → {hit:.2f}")
+        metrics = r_summary([(o["r_multiple"], o["r_net"] if "r_net" in keys else None, o["hit_sl"]) for o in v])
+        mix = Counter(o["exit_reason"] or "legacy" for o in v)
+        print(f"  {hk}: outcome records={len(v)} {fmt_r_summary(metrics)} {dict(mix)}")
+    print("  stop-distance k extrapolation unavailable: historical live outcome k at resolution is not recorded")
 
     # 3b. ADR-0050: the same outcomes split by the market regime recorded at issue
     print("\n3b) LONG 1h return by market regime recorded at issue (ADR-0050 shadow)")
@@ -336,76 +427,88 @@ def main() -> int:
     # check, so the rest of the diagnostic still runs against a bare copy of the
     # database with no server modules on the path.
     try:
-        from regime import BLOCKING_STATES
+        from regime import BLOCKING_STATES, STATES
     except ImportError:
         sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "server"))
-        from regime import BLOCKING_STATES
+        from regime import BLOCKING_STATES, STATES
+    gate_sel = " AND ".join(x for x in where if x != "entry > 0")
     gate_rows = conn.execute(
-        f"""SELECT s.id, s.direction, s.regime,
-                   COALESCE(s.regime, json_extract(s.features,'$.market_regime')) AS reg,
+        # Display the historical fallback but never classify it as market evidence;
+        # s.regime is a distinct TA state, not the market-wide regime.
+        f"""SELECT s.id, s.direction, s.regime, s.origin, s.voided_at,
+                   COALESCE(json_extract(s.features,'$.market_regime'), s.regime) AS reg,
+                   json_extract(s.features,'$.market_regime') IS NOT NULL AS has_regime,
                    json_extract(s.features,'$.shadow_arms."C_gate".direction') AS c_gate_dir,
                    json_extract(s.features,'$.shadow_arms') IS NOT NULL AS has_arms
-            FROM signal_log s WHERE {sel.replace('timeframe', 's.timeframe')}
+            FROM signal_log s WHERE {gate_sel}
               AND s.direction = 'LONG'""",
         params).fetchall()
+    voided = sum(r["voided_at"] is not None for r in gate_rows)
+    nonlive = sum(r["voided_at"] is None and r["origin"] != "live" for r in gate_rows)
+    origins = Counter(str(r["origin"]) if r["origin"] is not None else "<NULL>"
+                      for r in gate_rows if r["voided_at"] is None and r["origin"] != "live")
+    print(f"  cohort: origin=live, voided_at IS NULL; not price-filtered. "
+          f"Excluded voided={voided}, non-live/unknown-origin={nonlive}, origins={dict(origins)}")
+    gate_rows = [r for r in gate_rows if r["voided_at"] is None and r["origin"] == "live"]
     if not gate_rows:
-        print("  (no LONG rows in this window)")
+        print("  (no non-void live LONG rows in this window)")
     else:
         def _state(r) -> str:
-            return str(r["reg"] or "not-recorded")
+            # `s.regime` is TA TREND/RANGE, not the market-wide state; a
+            # coincidental fallback label must never count as market evidence.
+            return str(r["reg"] or "not-recorded") if r["has_regime"] else "not-recorded"
 
+        ta_states = Counter(str(r["regime"]) if r["regime"] is not None else "<NULL>" for r in gate_rows)
+        print(f"  TA regime (display only, never market evidence): {dict(ta_states)}")
         by_state = Counter(_state(r) for r in gate_rows)
-        blockable = sum(n for k, n in by_state.items() if k in BLOCKING_STATES)
-        live_long = len(gate_rows)
-        arm_present = sum(1 for r in gate_rows if r["has_arms"])
-        survivors = sum(1 for r in gate_rows if r["c_gate_dir"] == "LONG")
-        c_gate_silent = sum(1 for r in gate_rows if r["c_gate_dir"] is None)
-
-        print(f"  live LONG rows          {live_long:5d}")
+        known = [r for r in gate_rows if _state(r) in STATES and _state(r) != "unknown"]
+        unclassified = len(gate_rows) - len(known)
+        blockable = [r for r in known if _state(r) in BLOCKING_STATES]
+        # Missing or unexpected verdicts are unknown, not successful blocks.
+        measured = [r for r in blockable if r["c_gate_dir"] in ("LONG", "NEUTRAL", "EXIT")]
+        still = sum(r["c_gate_dir"] == "LONG" for r in measured)
+        evaded = sum(r["c_gate_dir"] in ("NEUTRAL", "EXIT") for r in known
+                     if _state(r) not in BLOCKING_STATES)
+        arm_present = sum(r["c_gate_dir"] is not None for r in gate_rows)
+        survivors = sum(r["c_gate_dir"] == "LONG" for r in gate_rows)
+        silent = len(gate_rows) - arm_present
+        invalid_verdicts = sum(r["c_gate_dir"] not in ("LONG", "NEUTRAL", "EXIT") for r in gate_rows)
+        with_regime = sum(bool(r["has_regime"]) for r in gate_rows)
+        print(f"  live LONG rows          {len(gate_rows):5d}")
         for k, n in sorted(by_state.items(), key=lambda kv: -kv[1]):
             mark = "  <- blocking state" if k in BLOCKING_STATES else ""
             print(f"    regime {k:14s} {n:5d}{mark}")
-        print(f"  rows a blocking state should have removed   {blockable:5d}")
+        print(f"  rows a blocking state should have removed   {len(blockable):5d}")
+        print(f"  rows carrying features.market_regime       {with_regime:5d}")
+        print(f"  rows with unclassified regime               {unclassified:5d}")
         print(f"  rows carrying a C_gate verdict             {arm_present:5d}")
         if arm_present:
             print(f"  ...of which C_gate said LONG               {survivors:5d}")
-            still = sum(1 for r in gate_rows
-                        if r["c_gate_dir"] == "LONG" and _state(r) in BLOCKING_STATES)
             print(f"  C_gate said LONG inside a blocking state   {still:5d}  "
-                  f"(a non-zero here is the defect, not a measurement)")
-            evaded = sum(1 for r in gate_rows
-                         if r["c_gate_dir"] is not None and r["c_gate_dir"] != "LONG"
-                         and _state(r) not in BLOCKING_STATES)
+                  "(a non-zero here is a defect)")
             print(f"  C_gate refused a row in a passing state    {evaded:5d}  "
-                  f"(a second filter — depth/spread — acting inside a passing regime)")
-            if c_gate_silent:
-                print(f"  rows with no C_gate verdict at all         {c_gate_silent:5d}")
-        else:
-            print("  every LIVE LONG row has the same direction as A_live, so the gate")
-            print("  cannot be distinguished from the reference here — this window has no")
-            print("  blocking-state rows to prove it on.")
-        # The verdict compares the rows the gate should have removed (`still`)
-        # against the rows it could have removed (`blockable`). `survivors` is
-        # deliberately not used: a C_gate LONG in a *passing* regime is correct
-        # behaviour, not a leak.
-        if blockable == 0:
-            print("  verdict: NO EVIDENCE in this window — the regime never entered a")
-            print("           blocking state, so the gate was never asked to act. That is")
+                  "(another filter may be active)")
+        if silent:
+            print(f"  rows with no C_gate verdict at all         {silent:5d}")
+        print(f"  blocking rows with measurable verdict      {len(measured):5d}")
+        if still:
+            label = "BROKEN" if len(measured) == len(blockable) and still == len(blockable) else "LEAKING"
+            print(f"  verdict: {label} — {still} of {len(measured)} measured blocking rows survived.")
+        elif not blockable and not unclassified:
+            print("  verdict: NO EVIDENCE in this window — no blocking-state LONG rows;")
             print("           not the same as 'it works'. Re-run after an fx-shock/risk-off day.")
-        elif not arm_present:
-            print("  verdict: NOT MEASURABLE — the rows predate ADR-0051, so the gate's")
-            print("           decision was never recorded next to the live one.")
-        elif still == blockable:
-            print("  verdict: BROKEN — every row a blocking state should have removed is")
-            print("           still recorded as a C_gate LONG.")
-        elif still > 0:
-            print(f"  verdict: LEAKING — {still} of {blockable} blockable rows survived the gate.")
-        elif evaded > 0:
-            print("  verdict: GATE HOLDS, SECOND FILTER ACTIVE — nothing survived a blocking")
-            print("           state, but rows in passing states were refused too. Do not read")
-            print("           C_gate's result as 'the regime gate alone'.")
+        elif not arm_present and blockable:
+            print("  verdict: NOT MEASURABLE — blocking rows have no verdict; they may")
+            print("           predate ADR-0051. Do not infer that they were blocked.")
+        elif unclassified or invalid_verdicts or len(measured) < len(blockable):
+            print("  verdict: INCOMPLETE — unclassified regimes or missing/invalid blocking")
+            print("           verdicts prevent a complete gate assessment.")
+        elif evaded:
+            print("  verdict: GATE HOLDS, SECOND FILTER ACTIVE — measured blocking rows were")
+            print("           refused, but some passing-state rows were refused too.")
         else:
-            print("  verdict: CONSISTENT — every blockable row was blocked and nothing else was.")
+            print("  verdict: CONSISTENT — every measured blocking-state row was refused")
+            print("           (risk-off/fx-shock LONG → NEUTRAL or EXIT); no passing-state refusal.")
 
     # 4. symbols
     print("\n4) 1h return after LONG by symbol (n ≥ 15)")
@@ -419,56 +522,114 @@ def main() -> int:
         print("  …")
         for s, v in table[-4:]:
             print(f"  {s:12s} n={len(v):3d} mean={st.mean(v):+.3f}%")
-    # 5. ADR-0051 shadow arms: identical bars, identical stop geometry, different verdicts
-    print("\n5) Shadow arms (ADR-0051): H1 R̄ / stop-rate of the bars each arm called LONG")
-    has_shadow = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='signal_shadow_outcomes'").fetchone()
-    arm_rows = [] if not has_shadow else conn.execute(
-        f"""SELECT s.id, s.direction, s.features,
-                   o.r_multiple AS r2, o.hit_sl AS sl2,
-                   (SELECT r_multiple FROM signal_shadow_outcomes x
-                     WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=2.0) AS r2s,
-                   (SELECT hit_sl FROM signal_shadow_outcomes x
-                     WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=2.0) AS sl2s,
-                   (SELECT r_multiple FROM signal_shadow_outcomes x
-                     WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=3.0) AS r3,
-                   (SELECT hit_sl FROM signal_shadow_outcomes x
-                     WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=3.0) AS sl3
+    # 5. The live outcome table does not persist the k used at resolution.
+    # Only explicitly k-tagged shadow outcomes belong in k=2 / k=3 groups.
+    print("\n5) Shadow arms (ADR-0051): H1 outcome R by recorded k")
+    has_shadow = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='signal_shadow_outcomes'").fetchone())
+    outcome_cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_outcomes)")}
+    shadow_cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_shadow_outcomes)")}
+    outcome_net = "o.r_net" if "r_net" in outcome_cols else "NULL"
+
+    def shadow_value(column: str, k: int) -> str:
+        if not has_shadow or column not in shadow_cols:
+            return "NULL"
+        return (f"(SELECT x.{column} FROM signal_shadow_outcomes x WHERE x.signal_id=s.id "
+                f"AND x.horizon_key='H1' AND x.risk_k={k}.0)")
+
+    arm_rows = conn.execute(
+        f"""SELECT s.id, s.direction, s.features, s.origin, s.voided_at,
+                   o.signal_id IS NOT NULL AS live_present,
+                   {"EXISTS(SELECT 1 FROM signal_shadow_outcomes x WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=2.0)" if has_shadow else "0"} AS present2,
+                   {"EXISTS(SELECT 1 FROM signal_shadow_outcomes x WHERE x.signal_id=s.id AND x.horizon_key='H1' AND x.risk_k=3.0)" if has_shadow else "0"} AS present3,
+                   o.r_multiple AS live_r, o.hit_sl AS live_sl, {outcome_net} AS live_net,
+                   {shadow_value('r_multiple', 2)} AS r2, {shadow_value('hit_sl', 2)} AS sl2,
+                   {shadow_value('r_net', 2)} AS n2,
+                   {shadow_value('r_multiple', 3)} AS r3, {shadow_value('hit_sl', 3)} AS sl3,
+                   {shadow_value('r_net', 3)} AS n3
             FROM signal_log s
             LEFT JOIN signal_outcomes o ON o.signal_id=s.id AND o.horizon_key='H1'
-            WHERE {sel} AND json_extract(s.features,'$.shadow_arms') IS NOT NULL""", params).fetchall()
+            WHERE {sel}""", params).fetchall()
+    if contract_slice:
+        selected_ids = {r["id"] for r in rows}
+        arm_rows = [r for r in arm_rows if r["id"] in selected_ids]
+    voided = sum(r["voided_at"] is not None for r in arm_rows)
+    nonlive = sum(r["voided_at"] is None and r["origin"] != "live" for r in arm_rows)
+    origins = Counter(str(r["origin"]) if r["origin"] is not None else "<NULL>"
+                      for r in arm_rows if r["voided_at"] is None and r["origin"] != "live")
+    price_excluded = sum(r["voided_at"] is None and r["origin"] == "live" and r["id"] not in all_eligible_ids
+                         for r in arm_rows)
+    arm_rows = [r for r in arm_rows if r["voided_at"] is None and r["origin"] == "live"
+                and r["id"] in eligible_ids]
+    print(f"  cohort: origin=live, voided_at IS NULL, positive entry, eligible price contract. "
+          f"Excluded signal rows: voided={voided}, non-live/unknown-origin={nonlive}, origins={dict(origins)}, "
+          f"ineligible IRT={price_excluded}")
     if not arm_rows:
-        print("  (no shadow table / no rows with arms yet — they appear with the first deploy of ADR-0051)")
+        print("  (no eligible live non-void rows)")
     else:
         import json as _json
-        arms: dict[str, dict[str, list]] = defaultdict(lambda: {"r2": [], "sl2": [], "r3": [], "sl3": []})
-        for r in arm_rows:
-            feats = _json.loads(r["features"] or "{}")
-            verdicts = {"A_live": {"direction": r["direction"]}, **(feats.get("shadow_arms") or {})}
-            r2 = r["r2"] if r["r2"] is not None else r["r2s"]
-            sl2 = r["sl2"] if r["sl2"] is not None else r["sl2s"]
-            for name, v in verdicts.items():
-                if (v or {}).get("direction") != "LONG":
-                    continue
-                if r2 is not None:
-                    arms[name]["r2"].append(r2)
-                    arms[name]["sl2"].append(sl2 or 0)
-                if r["r3"] is not None:
-                    arms[name]["r3"].append(r["r3"])
-                    arms[name]["sl3"].append(r["sl3"] or 0)
-        print(f"  {'arm':10s} {'n(k=2)':>7s} {'R̄ k=2':>8s} {'stop%':>6s}   {'n(k=3)':>7s} {'R̄ k=3':>8s} {'stop%':>6s}")
+        def recorded_arms(r):
+            try:
+                features = _json.loads(r["features"] or "{}")
+            except (ValueError, TypeError):
+                return None
+            value = features.get("shadow_arms") if isinstance(features, dict) else None
+            return value if isinstance(value, dict) else None
+
+        recorded = [recorded_arms(r) for r in arm_rows]
+        with_arms = sum(v is not None for v in recorded)
+        print(f"  eligible rows={len(arm_rows)}; with shadow_arms={with_arms}; "
+              f"without shadow_arms={len(arm_rows)-with_arms} (missing or non-object)")
+        names = sorted({name for values in recorded if values is not None for name in values if name != "A_live"})
+        arms: dict[str, list] = {"A_live": [r for r in arm_rows if r["direction"] == "LONG"]}
+        for name in names:
+            valid = missing = invalid = 0
+            selected = []
+            for r, values in zip(arm_rows, recorded, strict=True):
+                value = values.get(name) if values is not None else None
+                if value is None:
+                    missing += 1
+                elif not isinstance(value, dict) or value.get("direction") not in ("LONG", "NEUTRAL", "EXIT"):
+                    invalid += 1
+                else:
+                    valid += 1
+                    if value["direction"] == "LONG":
+                        selected.append(r)
+            print(f"  {name}: verdict valid={valid} missing={missing} invalid={invalid} of {len(arm_rows)} eligible rows")
+            arms[name] = selected
+        print("  k2/k3: explicitly tagged shadow outcomes only; live outcomes below have unknown k and are separate.")
+        print("  Outcome coverage can be structurally asymmetric: default resolver omits live-LONG k2 shadow outcomes.")
+        print("  Present means H1 record exists, even if metric values are NULL; missing means no record.")
+        print("  A signal may appear in shadow and live; counts are not additive. No cross-arm/k comparison is implied.")
         for name in sorted(arms):
-            a = arms[name]
-            def _f(v): return f"{st.mean(v):+.3f}" if v else "   —  "
-            def _p(v): return f"{100 * st.mean(v):5.0f}%" if v else "   — "
-            print(f"  {name:10s} {len(a['r2']):7d} {_f(a['r2']):>8s} {_p(a['sl2']):>6s}   "
-                  f"{len(a['r3']):7d} {_f(a['r3']):>8s} {_p(a['sl3']):>6s}")
-        print("  read: same bars, same entry/ATR; an arm 'wins' only with ≥500 LONGs and non-overlapping 95% CIs.")
+            selected = arms[name]
+            live_selected = sum(r["direction"] == "LONG" for r in selected)
+            print(f"  {name}: selected LONG={len(selected)} (live-LONG={live_selected}, shadow-only={len(selected)-live_selected})")
+            for outcome_label, cols, present in (("k2", ("r2", "n2", "sl2"), "present2"),
+                                                  ("k3", ("r3", "n3", "sl3"), "present3"),
+                                                  ("live-k-unknown", ("live_r", "live_net", "live_sl"), "live_present")):
+                present_rows = [r for r in selected if r[present]]
+                present_live = sum(r["direction"] == "LONG" for r in present_rows)
+                values = [tuple(r[col] for col in cols) for r in present_rows]
+                print(f"  {name:12s} {outcome_label:14s} {fmt_r_summary(r_summary(values))} "
+                      f"records={len(present_rows)} missing={len(selected)-len(present_rows)} "
+                      f"present live-LONG={present_live} shadow-only={len(present_rows)-present_live}; "
+                      f"missing live-LONG={live_selected-present_live} "
+                      f"shadow-only={len(selected)-live_selected-(len(present_rows)-present_live)}")
+        print("  The cohorts can differ; compare fees only using the paired gross/net of the same rows.")
+        print("  A policy comparison requires ≥500 LONGs and non-overlapping 95% CIs; this report does not compute them.")
 
     if args.paper:
         print_paper_rejects(args.paper, since)
 
-    print("\nsection 1/2/4 returns are gross; R̄net (section 3) deducts the round-trip fee assumption recorded per row; the clean window may be short — read with the date range in mind.")
+    print("\nsection 1/2/4 returns are gross; R̄net (sections 3 and 5) deducts the round-trip fee assumption recorded per row; the clean window may be short — read with the date range in mind.")
+    if not contract_slice and len(contracts) > 1:
+        print("\nContract-specific reports follow; gate audit remains independently unfiltered by price contract.")
+        for one_contract in contracts:
+            status = _report(args, conn, since, contract_slice=True, contract=one_contract)
+            if status:
+                print(f"contract-specific report failed: {label(one_contract)} (status {status})", file=sys.stderr)
+                return status
     return 0
 
 
