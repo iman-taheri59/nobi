@@ -4,7 +4,14 @@
 
 ## Unreleased
 
+## 3.0.0
+
 - **Paper-only auto-approval of the desk approval queue — OFF by default (ADR-0060):** the queue card on the Manual Trading Desk gains a switch, «Queue auto-approval (paper only)». While armed, a server-side loop replays the desk's own selection (LONG, top 5 by composite, per-symbol execution mode `semi`) and routes each candidate through the exact function the Approve button calls (`/api/paper/order`, `source=QUEUE`): queue provenance/staleness, the drift guard at placement time, the ten broker gates and the per-candle idempotency key (`nobi-q-…`) all apply unchanged. An ambiguous submission is never auto-retried; every decision is journalled with actor `auto-approve`. There is no live path (the repo holds no Nobitex key and has no `POST /market/orders`); user-configurable condition filters are phase 2 and will be shadow-measured first. `GET/POST /api/auto/approve`, journal KV `auto_approve`, `NBX_AUTO_APPROVE_*` knobs. 14 new tests.
+
+- **Phase 2 diagnostics:** correct regime audit and price-contract error reporting, round-trip fee reporting and sample counts; the void/backfill policy is unchanged. **Breaking JSON output change:** `price_contract_quality.contracts_before_filter` changes from an object to a list of `{contract,count}`; machine consumers must adapt.
+- **Login UI:** fix the focus race that could interrupt credential entry.
+- **Dependencies:** update FastAPI, NumPy, Pydantic and CI tooling from the changes merged after 2.6.0.
+- **Deployment:** an administrator must separately validate and install the exact v3.0.0 sudoers pin before deployment.
 
 ## 2.6.0
 

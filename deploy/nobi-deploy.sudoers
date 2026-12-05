@@ -79,3 +79,13 @@ deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --v
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v2.6.0
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v2.6.0 --accept-unit-change
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v2.6.0 --accept-unit-change
+
+# v3.0.0: same eight argv shapes, exact tag (sudo-rs: no argument globs).
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.0.0
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.0.0
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.0.0 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.0.0 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.0.0
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.0.0
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.0.0 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.0.0 --accept-unit-change
