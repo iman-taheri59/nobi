@@ -492,8 +492,8 @@ def _report(args, conn, since, *, contract_slice=False, contract=None) -> int:
             print(f"  rows with no C_gate verdict at all         {silent:5d}")
         print(f"  blocking rows with measurable verdict      {len(measured):5d}")
         if still:
-            label = "BROKEN" if len(measured) == len(blockable) and still == len(blockable) else "LEAKING"
-            print(f"  verdict: {label} — {still} of {len(measured)} measured blocking rows survived.")
+            gate_verdict = "BROKEN" if len(measured) == len(blockable) and still == len(blockable) else "LEAKING"
+            print(f"  verdict: {gate_verdict} — {still} of {len(measured)} measured blocking rows survived.")
         elif not blockable and not unclassified:
             print("  verdict: NO EVIDENCE in this window — no blocking-state LONG rows;")
             print("           not the same as 'it works'. Re-run after an fx-shock/risk-off day.")

@@ -4,6 +4,8 @@ The implementation is on this branch; `implementation-v7.fa.md` and
 `independent-review-v7.fa.md` describe the latest local implementation and
 independent review. `reproduce-v7.py` uses synthetic SQLite fixtures only and
 intentionally checks the unresolved review findings as well as positive controls.
+The label collision is now a positive regression control; the original
+`reproduction-v7.log` records the historical failure, not the current result.
 Run it from the repository root with `python3 docs/analysis/phase2-review/reproduce-v7.py`.
 
 The CoinGecko file is **an unverified audit proposal, not a registry update**.
