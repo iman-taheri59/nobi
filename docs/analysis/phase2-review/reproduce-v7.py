@@ -1,6 +1,6 @@
 """Independent synthetic review of phase-2 v7; no production data.
 
-Set REVIEW_V7_REPO to a clean base checkout with combined v5 applied.
+Set REVIEW_V7_REPO to a checkout including the label error-path fix.
 """
 from __future__ import annotations
 
@@ -176,13 +176,11 @@ def broken_gate_and_subreport_failure(path):
         return original(args,conn,since,contract_slice=contract_slice,contract=contract)
     jd._report=forced_failure
     try:
-        try:
-            run(jd.main,['journal_diagnostic',str(path)])
-        except TypeError as exc:
-            assert "'str' object is not callable" in str(exc)
-            print('FINDING error path: gate verdict BROKEN and injected per-contract status=7 ->',repr(str(exc)))
-        else:
-            raise AssertionError('expected string label shadowing callable')
+        code,out,err=run(jd.main,['journal_diagnostic',str(path)])
+        assert 'verdict: BROKEN' in out
+        assert code == 7,code
+        assert 'contract-specific report failed: "v1" (status 7)' in err,err
+        print('CONTROL error path: gate verdict BROKEN and injected per-contract status=7 preserved.')
     finally:
         jd._report=original
 

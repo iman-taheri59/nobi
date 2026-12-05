@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 import journal
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -205,6 +207,47 @@ def test_failed_contract_subreport_propagates_exit_status(tmp_path, monkeypatch,
     code, _out, err = run(monkeypatch, capsys, jd.main, path)
     assert code == 7
     assert "contract-specific report failed:" in err
+
+
+@pytest.mark.parametrize(
+    ("gate_directions", "verdict"),
+    [(("LONG", "LONG"), "BROKEN"), (("LONG", "NEUTRAL"), "LEAKING")],
+)
+@pytest.mark.parametrize(
+    ("failing_contract", "rendered"),
+    [(None, "null"), ("<NULL>", '"<NULL>"')],
+)
+def test_gate_verdict_and_contract_failure_preserve_status_and_label(
+    tmp_path, monkeypatch, capsys, gate_directions, verdict, failing_contract, rendered,
+):
+    path = tmp_path / "j.db"
+    conn = database(path)
+    for index, (contract, direction) in enumerate(
+        zip(("v1", failing_contract), gate_directions, strict=True)
+    ):
+        features = {"market_regime": "risk-off", "shadow_arms": {
+            "C_gate": {"direction": direction},
+        }}
+        add(conn, f"TEST{index}USDT", 1800000000, contract=contract, features=features)
+    conn.commit()
+    conn.close()
+    original = jd._report
+    calls = []
+
+    def fail_target(args, conn, since, *, contract_slice=False, contract=None):
+        if contract_slice:
+            calls.append(contract)
+            if contract == failing_contract:
+                return 7
+        return original(args, conn, since, contract_slice=contract_slice, contract=contract)
+
+    monkeypatch.setattr(jd, "_report", fail_target)
+    code, out, err = run(monkeypatch, capsys, jd.main, path)
+    assert f"verdict: {verdict}" in out
+    assert code == 7
+    assert err.strip() == f"contract-specific report failed: {rendered} (status 7)"
+    assert calls[-1] == failing_contract
+    assert len(calls) == len(set(calls))
 
 
 def test_endpoint_each_exclusion_and_null_void_semantics(tmp_path, monkeypatch, capsys):
