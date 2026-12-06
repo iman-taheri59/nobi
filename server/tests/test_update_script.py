@@ -199,7 +199,7 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
                               capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
     def head_remote() -> str:
-        return subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/main"], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/main"], check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
     def run_guard() -> str:
         harness = (
@@ -832,7 +832,7 @@ def test_product_code_the_update_rewrites_is_not_overwritten_even_with_yes(tmp_p
             f'ALLOW_DIRTY={force}\nASSUME_YES=1\nSTASH_EDITS={keep}\n'
             f'DATA_DIR={str(data)!r}\nSERVICE_USER={os.environ.get("USER", "user")!r}\n'
             'DO_CHECK=0\nREF=vtest\n'
-            + f'REMOTE_SHA={subprocess.check_output(["git", "-C", str(clone), "rev-parse", "origin/main"], text=True).strip()}\n' + guard
+            + f'REMOTE_SHA={subprocess.check_output(["git", "-C", str(clone), "rev-parse", "origin/main"], text=True, encoding="utf-8").strip()}\n' + guard
         )
         proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True,
                               encoding="utf-8", timeout=120)
@@ -850,8 +850,8 @@ def test_product_code_the_update_rewrites_is_not_overwritten_even_with_yes(tmp_p
     assert "DIE" not in kept, kept
     assert "after the backup step" in kept
     assert not list(data.glob("local-edits-*.patch"))
-    assert "hand edit" in (clone / "server" / "paper_trading.py").read_text()
-    assert not subprocess.check_output(["git", "-C", str(clone), "stash", "list"], text=True).strip()
+    assert "hand edit" in (clone / "server" / "paper_trading.py").read_text(encoding="utf-8")
+    assert not subprocess.check_output(["git", "-C", str(clone), "stash", "list"], text=True, encoding="utf-8").strip()
 
 
 
@@ -915,7 +915,7 @@ def test_a_committed_backtest_report_preserved_when_history_diverges(tmp_path):
     out = proc.stdout + proc.stderr
     assert "DIE" in out and "history diverged" in out, out
     assert report.read_text(encoding="utf-8") == '{"trades": []}\n'
-    assert subprocess.check_output(["git", "-C", str(clone), "show", "HEAD:server/backtest_reports/RUNUSDT-1h-123.json"], text=True).strip() == '{"trades": []}'
+    assert subprocess.check_output(["git", "-C", str(clone), "show", "HEAD:server/backtest_reports/RUNUSDT-1h-123.json"], text=True, encoding="utf-8").strip() == '{"trades": []}'
 
 
 
