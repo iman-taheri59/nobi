@@ -1,0 +1,414 @@
+# mypy: check_untyped_defs = False
+"""Real-Git regressions for updater preflight: no checkout or stash on --check."""
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "update_arvan.sh"
+pytestmark = pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"), reason="requires bash and git")
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo, message):
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    git(r, "config", "user.name", "Test")
+    git(r, "config", "user.email", "test@example.invalid")
+    (r / "change.txt").write_text("old\n")
+    (r / "keep.txt").write_text("keep\n")
+    (r / ".gitignore").write_text("ignored.txt\n")
+    old = commit(r, "old")
+    (r / "change.txt").write_text("new\n")
+    (r / "incoming.txt").write_text("upstream\n")
+    git(r, "add", "-f", "change.txt", "incoming.txt")
+    (r / "ignored.txt").write_text("upstream ignored name\n")
+    git(r, "add", "-f", "ignored.txt")
+    git(r, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "new")
+    target = git(r, "rev-parse", "HEAD")
+    git(r, "update-ref", "refs/remotes/origin/main", target)
+    git(r, "checkout", "--quiet", "--detach", old)
+    return r, old, target
+
+
+def guard(repo, target, *, check=1, keep=0):
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index('STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain')
+    end = text.index("# Committed local work", start)
+    block = text[start:end]
+    harness = (
+        'set -eu\nrunas() { "$@"; }\n'
+        'warn() { printf "WARN %s\\n" "$*"; }\n'
+        'die() { printf "DIE %s\\n" "$*" >&2; exit 1; }\n'
+        f'APP_DIR={str(repo)!r}\nDATA_DIR={str(repo.parent)!r}\n'
+        f'REMOTE_SHA={target!r}\nREMOTE=origin\nBRANCH=main\nSERVICE_USER=user\nREF=vtest\n'
+        f'DO_RESET=0\nALLOW_DIRTY=0\nASSUME_YES=1\nDO_CHECK={check}\nSTASH_EDITS={keep}\n'
+        + block
+    )
+    return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30)
+
+
+def snapshot(repo):
+    return (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"),
+            git(repo, "ls-files", "--stage"), git(repo, "stash", "list"),
+            (repo / ".git" / "index").read_bytes())
+
+
+def test_check_clean_fast_forward_never_moves_head_or_worktree(repo):
+    r, _old, target = repo
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode == 0, result.stderr
+    assert snapshot(r) == before
+    assert (r / "change.txt").read_text() == "old\n"
+
+
+def test_check_keep_edits_never_stashes_or_writes_patch(repo):
+    r, _, target = repo
+    (r / "change.txt").write_text("local edit\n")
+    before = snapshot(r)
+    result = guard(r, target, keep=1)
+    assert result.returncode != 0
+    assert snapshot(r) == before
+    assert (r / "change.txt").read_text() == "local edit\n"
+    assert not list(r.parent.glob("local-edits-*.patch"))
+
+
+def test_check_untracked_collision_fails_without_mutation(repo):
+    r, _, target = repo
+    (r / "incoming.txt").write_text("local untracked\n")
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode != 0
+    assert snapshot(r) == before
+    assert (r / "incoming.txt").read_text() == "local untracked\n"
+
+
+def test_check_ignored_collision_fails_without_mutation(repo):
+    r, _, target = repo
+    (r / "ignored.txt").write_text("local ignored\n")
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode != 0
+    assert snapshot(r) == before
+    assert (r / "ignored.txt").read_text() == "local ignored\n"
+
+
+def test_preflight_compares_actual_ref_not_origin_main(repo):
+    r, old, _ = repo
+    (r / "change.txt").write_text("local edit\n")
+    before = snapshot(r)
+    result = guard(r, old)
+    assert result.returncode == 0, result.stderr
+    assert snapshot(r) == before
+
+
+def test_unrelated_tracked_and_untracked_files_are_preserved(repo):
+    r, _, target = repo
+    (r / "keep.txt").write_text("unrelated edit\n")
+    (r / "local-data.txt").write_text("untracked\n")
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode == 0, result.stderr
+    assert snapshot(r) == before
+    assert (r / "keep.txt").read_text() == "unrelated edit\n"
+    assert (r / "local-data.txt").read_text() == "untracked\n"
+
+
+def test_check_staged_conflict_does_not_modify_index(repo):
+    r, _, target = repo
+    (r / "change.txt").write_text("staged edit\n")
+    git(r, "add", "change.txt")
+    before = snapshot(r)
+    result = guard(r, target, keep=1)
+    assert result.returncode != 0
+    assert snapshot(r) == before
+    assert git(r, "show", ":change.txt") == "staged edit"
+
+
+def test_ignored_unrelated_file_is_allowed_and_preserved(repo):
+    r, _, target = repo
+    (r / ".git" / "info" / "exclude").write_text("other-ignored.txt\n")
+    (r / "other-ignored.txt").write_text("important cache\n")
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode == 0, result.stderr
+    assert snapshot(r) == before
+    assert (r / "other-ignored.txt").read_text() == "important cache\n"
+
+
+def test_ignored_directory_collision_is_detected(repo):
+    r, _, target = repo
+    # ignored directory at a path the target needs as a regular file
+    (r / ".git" / "info" / "exclude").write_text("incoming.txt/\n")
+    (r / "incoming.txt").mkdir()
+    (r / "incoming.txt" / "valuable").write_text("keep\n")
+    before = snapshot(r)
+    result = guard(r, target)
+    assert result.returncode != 0
+    assert snapshot(r) == before
+    assert (r / "incoming.txt" / "valuable").read_text() == "keep\n"
+
+
+def test_real_keep_defers_stash_until_after_backup_and_preserves_index(repo):
+    r, _, target = repo
+    (r / "change.txt").write_text("staged state\n")
+    git(r, "add", "change.txt")
+    (r / "change.txt").write_text("staged and working state\n")
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index('STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain')
+    end = text.index("# Committed local work", start)
+    block = text[start:end]
+    stash_start = text.index('# If requested, preserve conflicting tracked edits only AFTER')
+    stash_end = text.index('# 6. The update itself', stash_start)
+    stash = text[stash_start:stash_end]
+    harness = (
+        'set -eu\nrunas() { "$@"; }\n'
+        'warn() { printf "WARN %s\\n" "$*"; }\n'
+        'die() { printf "DIE %s\\n" "$*" >&2; exit 1; }\n'
+        f'APP_DIR={str(r)!r}\nDATA_DIR={str(r.parent)!r}\nREMOTE_SHA={target!r}\n'
+        f'SERVICE_USER={__import__("getpass").getuser()!r}\nREF=vtest\n'
+        'DO_RESET=0\nALLOW_DIRTY=0\nASSUME_YES=1\nDO_CHECK=0\nSTASH_EDITS=1\n'
+        + block
+        + '\n[ -z "$(git -C "$APP_DIR" stash list)" ] || exit 23\n'
+        + 'test -z "$(find "$DATA_DIR" -maxdepth 1 -name \"local-edits-*.patch\" -print)" || exit 24\n'
+        + 'printf "backup complete\\n"\n' + stash
+    )
+    result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'backup complete' in result.stdout
+    assert git(r, "show", "stash^2:change.txt") == "staged state"
+    assert git(r, "show", "stash:change.txt") == "staged and working state"
+    patch = next(r.parent.glob("local-edits-*.patch"))
+    assert "staged and working state" in patch.read_text()
+    assert patch.stat().st_mode & 0o077 == 0
+    assert git(r, "rev-parse", "HEAD") != target
+
+
+def test_live_preflight_does_not_stash_before_a_failed_backup(repo):
+    r, _, target = repo
+    (r / "change.txt").write_text("local edit\n")
+    before = snapshot(r)
+    result = guard(r, target, check=0, keep=1)
+    # Guard has only planned a stash; an actual failed backup exits before stash.
+    assert result.returncode == 0, result.stderr
+    assert snapshot(r) == before
+    assert not list(r.parent.glob("local-edits-*.patch"))
+
+
+def test_non_fast_forward_branch_is_refused_without_mutation(repo):
+    r, _, target = repo
+    (r / "keep.txt").write_text("local commit\n")
+    commit(r, "local")
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index('STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain')
+    end = text.index("# Committed local work", start)
+    block = text[start:end]
+    harness = (
+        'set -eu\nrunas() { "$@"; }\nwarn() { :; }\n'
+        'die() { echo "DIE $*" >&2; exit 1; }\n'
+        f'APP_DIR={str(r)!r}\nREMOTE_SHA={target!r}\nREF=\n'
+        'DO_RESET=0\nALLOW_DIRTY=0\nDO_CHECK=1\nSTASH_EDITS=0\n' + block
+    )
+    before = snapshot(r)
+    result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert 'history diverged' in result.stderr
+    assert snapshot(r) == before
+
+
+@pytest.fixture
+def full_install(tmp_path):
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-q", "-b", "main")
+    (upstream / "VERSION").write_text("1.0\n")
+    (upstream / "product.txt").write_text("old\n")
+    (upstream / ".gitignore").write_text(".venv/\nlate.txt\n")
+    (upstream / "deploy").mkdir()
+    (upstream / "deploy" / "nobi.service").write_text("unit\n")
+    old = commit(upstream, "old")
+    install = tmp_path / "install"
+    subprocess.run(["git", "clone", "-q", str(upstream), str(install)], check=True)
+    (upstream / "VERSION").write_text("2.0\n")
+    (upstream / "product.txt").write_text("new\n")
+    (upstream / "late.txt").write_text("upstream ignored-name\n")
+    git(upstream, "add", "-f", "late.txt")
+    target = commit(upstream, "new")
+    git(upstream, "tag", "v2")
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    def exe(name, content):
+        p = bins / name
+        p.write_text("#!/bin/bash\nset -e\n" + content + "\n")
+        p.chmod(0o755)
+    exe("id", 'if [ "$1" = "-u" ]; then echo 0; else /usr/bin/id "$@"; fi')
+    exe("sudo", 'shift 3; exec "$@"')
+    exe("systemctl", 'echo "systemctl $*" >> "$EVENTS"; exit 0')
+    exe("curl", 'echo \'{"version":"1.0"}\'')
+    exe("chown", 'echo "chown $*" >> "$EVENTS"')
+    shim = install / ".venv" / "bin" / "python"
+    shim.parent.mkdir(parents=True)
+    shim.write_text('''#!/bin/bash
+set -e
+if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then echo pip >> "$EVENTS"; exit 0; fi
+if [[ "$1" = */scripts/state_backup.py ]]; then
+  echo "backup $(git -C "$APP_DIR" rev-parse HEAD)" >> "$EVENTS"
+  if [ "${BACKUP_FAIL:-0}" = 1 ]; then exit 1; fi
+  if [ "${LATE_COLLISION:-0}" = 1 ]; then echo "precious late data" > "$APP_DIR/late.txt"; fi
+  echo "synthetic backup created"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [[ "$2" = 'import fastapi'* ]]; then echo imports-ok; exit 0; fi
+exec /usr/bin/python3 "$@"
+''')
+    shim.chmod(0o755)
+    data, unit = tmp_path / "data", tmp_path / "units"
+    data.mkdir()
+    unit.mkdir()
+    (unit / "nobi.service").write_text("unit\n")
+    events = tmp_path / "events"
+    env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}", APP_DIR=str(install),
+               DATA_DIR=str(data), UNIT_DIR=str(unit), SERVICE_USER=__import__('getpass').getuser(),
+               ENV_FILE=str(tmp_path / "no-env"), EVENTS=str(events),
+               SHARE_DIR=str(tmp_path / "no-share"), LIBEXEC_DIR=str(tmp_path / "no-libexec"))
+    def run(*args, **extra):
+        return subprocess.run(["bash", str(SCRIPT), *args], env={**env, **extra},
+                              capture_output=True, text=True, timeout=30)
+    return install, data, events, old, target, run
+
+
+def test_full_check_fetches_but_never_updates_or_stashes(full_install):
+    install, data, events, _old, target, run = full_install
+    (install / "product.txt").write_text("local edit\n")
+    before = snapshot(install)
+    result = run("--check", "--keep-local-edits", "--ref", "v2")
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert snapshot(install) == before
+    assert git(install, "rev-parse", "origin/main") == target
+    assert not list(data.glob("local-edits-*.patch"))
+    assert (install / "product.txt").read_text() == "local edit\n"
+    assert not events.exists() or "backup " not in events.read_text()
+
+
+def test_full_deploy_backs_up_before_git_and_stash(full_install):
+    install, data, events, old, target, run = full_install
+    (install / "product.txt").write_text("local edit\n")
+    result = run("--yes", "--backup", "--keep-local-edits", "--ref", "v2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"backup {old}" in events.read_text()
+    assert git(install, "rev-parse", "HEAD") == target
+    assert git(install, "show", "stash:product.txt") == "local edit"
+    assert "local edit" in next(data.glob("local-edits-*.patch")).read_text()
+    assert "systemctl restart nobi" in events.read_text()
+
+
+def test_full_failed_backup_does_not_stash_or_advance(full_install):
+    install, data, events, _old, _target, run = full_install
+    (install / "product.txt").write_text("local edit\n")
+    before = snapshot(install)
+    result = run("--yes", "--backup", "--keep-local-edits", "--ref", "v2", BACKUP_FAIL="1")
+    assert result.returncode != 0
+    assert snapshot(install) == before
+    assert not list(data.glob("local-edits-*.patch"))
+    assert "systemctl restart" not in events.read_text()
+
+
+def test_full_late_ignored_collision_survives_and_stops_checkout(full_install):
+    install, _data, events, old, _target, run = full_install
+    result = run("--yes", "--backup", "--ref", "v2", LATE_COLLISION="1")
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert git(install, "rev-parse", "HEAD") == old
+    assert (install / "late.txt").read_text() == "precious late data\n"
+    assert f"backup {old}" in events.read_text()
+    assert "systemctl restart" not in events.read_text()
+
+
+def test_full_destructive_options_refused_before_fetch(full_install):
+    install, _data, _events, old, _target, run = full_install
+    for option in ("--reset", "--force"):
+        result = run("--check", option)
+        assert result.returncode != 0
+        assert "disabled" in result.stderr
+        assert git(install, "rev-parse", "origin/main") == old
+
+
+def test_full_check_clean_does_not_move_head(full_install):
+    install, _data, _events, _old, target, run = full_install
+    before = snapshot(install)
+    result = run("--check", "--ref", "v2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert snapshot(install) == before
+    assert git(install, "rev-parse", "origin/main") == target
+    assert "git fetch may update refs" in result.stdout
+    assert (install / "product.txt").read_text() == "old\n"
+
+
+def test_full_check_validates_requested_tag_not_newer_main(full_install):
+    install, _, _, _old, _target, run = full_install
+    upstream = install.parent / "upstream"
+    (upstream / "only-on-main.txt").write_text("newer\n")
+    third = commit(upstream, "newer main")
+    (install / "only-on-main.txt").write_text("valuable local\n")
+    before = snapshot(install)
+    result = run("--check", "--ref", "v2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert git(install, "rev-parse", "origin/main") == third
+    assert snapshot(install) == before
+    assert (install / "only-on-main.txt").read_text() == "valuable local\n"
+
+
+def test_full_branch_late_ignored_collision_is_not_overwritten(full_install):
+    install, _, events, old, _, run = full_install
+    result = run("--yes", "--backup", LATE_COLLISION="1")
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert git(install, "rev-parse", "HEAD") == old
+    assert (install / "late.txt").read_text() == "precious late data\n"
+    assert "systemctl restart" not in events.read_text()
+
+
+def test_full_ignored_collision_with_other_edit_never_stashes(full_install):
+    install, data, events, _old, _, run = full_install
+    # Collision is unrelated to a separate tracked edit; saving the latter
+    # cannot fix it and should not be attempted before returning an error.
+    (install / "deploy" / "nobi.service").write_text("local unit edit\n")
+    (install / "late.txt").write_text("ignored local data\n")
+    before = snapshot(install)
+    result = run("--yes", "--backup", "--keep-local-edits", "--ref", "v2")
+    assert result.returncode != 0
+    assert snapshot(install) == before
+    assert not list(data.glob("local-edits-*.patch"))
+    assert (install / "late.txt").read_text() == "ignored local data\n"
+    assert not events.exists() or "backup " not in events.read_text()
+
+
+def test_full_untracked_collision_with_other_edit_never_stashes(full_install):
+    install, data, events, _old, _, run = full_install
+    upstream = install.parent / "upstream"
+    (upstream / "new-untracked.txt").write_text("upstream\n")
+    commit(upstream, "add path")
+    (install / "new-untracked.txt").write_text("precious local\n")
+    (install / "deploy" / "nobi.service").write_text("local unit edit\n")
+    before = snapshot(install)
+    result = run("--yes", "--backup", "--keep-local-edits")
+    assert result.returncode != 0
+    assert snapshot(install) == before
+    assert (install / "new-untracked.txt").read_text() == "precious local\n"
+    assert not list(data.glob("local-edits-*.patch"))
+    assert not events.exists() or "backup " not in events.read_text()

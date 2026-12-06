@@ -7,10 +7,10 @@
 # the service actually came back, and say how to get out if it did not.
 #
 #   sudo bash scripts/update_arvan.sh              # show what is incoming, then ask
-#   sudo bash scripts/update_arvan.sh --check      # look, and touch nothing
+#   sudo bash scripts/update_arvan.sh --check      # fetch refs, then check without changing checkout or stash
 #   sudo bash scripts/update_arvan.sh --yes        # unattended, no prompt
-#   sudo bash scripts/update_arvan.sh --reset      # fork/branch: fetch + reset --hard
-#   sudo bash scripts/update_arvan.sh --force      # with --reset, also discard uncommitted edits
+#   sudo bash scripts/update_arvan.sh --reset      # disabled; requires separate manual recovery
+#   sudo bash scripts/update_arvan.sh --force      # disabled; cannot bypass preflight
 #   sudo bash scripts/update_arvan.sh --backup     # state_backup.py snapshot of the 3 databases first
 #   sudo bash scripts/update_arvan.sh --verify     # then run check_deploy.py
 #   sudo bash scripts/update_arvan.sh --verify --public https://capoy.ir
@@ -86,6 +86,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Destructive reset/clean could erase untracked or ignored data. Fail closed.
+[ "$DO_RESET" -eq 0 ] || die "--reset is disabled: destructive reset/clean requires manual recovery"
+[ "$ALLOW_DIRTY" -eq 0 ] || die "--force is disabled: preflight protections cannot be bypassed"
+
 # --------------------------------------------------------------------------- #
 # 0. Preconditions — fail here, before anything is touched
 # --------------------------------------------------------------------------- #
@@ -119,19 +123,14 @@ if ! systemctl show "${SERVICE}.service" -p Id --value >/dev/null 2>&1 \
   exit 1
 fi
 have git || die "git is not installed"
+have python3 || die "python3 is required for non-mutating preflight"
 have curl || die "curl is not installed (the health check needs it)"
 
-# The venv must be writable by the service user. A pip run as root by an older
-# update leaves root-owned files, and then every later install fails with EACCES
-# — which reads as "the update broke" when the cause is ownership.
+# Ownership repair is deferred until after a requested backup. --check only reports it.
+VENV_NEEDS_CHOWN=0
 if [ -n "$(find "$APP_DIR/.venv" ! -user "$SERVICE_USER" -print -quit 2>/dev/null)" ]; then
-  warn "$APP_DIR/.venv has files not owned by $SERVICE_USER (an earlier pip ran as root)"
-  if [ "$DO_CHECK" -eq 1 ]; then
-    warn "would fix with: chown -R $SERVICE_USER:$SERVICE_USER $APP_DIR/.venv"
-  else
-    chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.venv"
-    printf '    ownership fixed\n'
-  fi
+  VENV_NEEDS_CHOWN=1
+  warn "$APP_DIR/.venv has files not owned by $SERVICE_USER; repair deferred until after backup step (if requested)"
 fi
 
 # --------------------------------------------------------------------------- #
@@ -282,94 +281,79 @@ else
   echo
   # The version the operator will end up on, read from the incoming tree rather
   # than guessed from the tag list.
-  NEW_VER="$(runas git -C "$APP_DIR" show "origin/$BRANCH:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+  NEW_VER="$(runas git -C "$APP_DIR" show "$REMOTE_SHA:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
   [ -n "$NEW_VER" ] && printf '    VERSION after the update: %s\n' "$NEW_VER"
 fi
 
 # --------------------------------------------------------------------------- #
-# 3. A dirty checkout is the one thing that can lose work
+# 3. Non-mutating preflight for the exact target
 # --------------------------------------------------------------------------- #
-# `git status --porcelain` prints untracked files with `??`, and a fast-forward
-# does not care about those unless the incoming commit would overwrite them. Measured on a scratch clone: a checkout holding `.cache/` and
-# `untracked.txt` fast-forwards cleanly, while a *modified tracked* file aborts
-# the merge with "Please commit your changes or stash them". A working install
-# grows a pip or pytest cache within hours of booting, so refusing to update over
-# one is a guard that blocks the thing it is meant to protect.
-#
-# So the list of changed files is printed either way, and the decision belongs to
-# `git merge --ff-only`: it is the operation that will run, and it is the only
-# thing that knows which edits it would overwrite.
-STATUS="$(runas git -C "$APP_DIR" status --porcelain 2>/dev/null || true)"
+# `git merge --ff-only --no-commit` IS NOT a dry run: an FF moves HEAD even
+# with --no-commit, and merge --abort cannot undo it. read-tree --dry-run asks
+# Git to validate index/worktree updates without changing either. A tag deploy
+# must check REMOTE_SHA, not origin/main, which may contain unrelated changes.
+STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain --untracked-files=normal)" || die "cannot read checkout status"
 BLOCKING="$(printf '%s\n' "$STATUS" | grep -v '^?? ' || true)"
-# The question is "would the fast-forward be refused?", and only git answers it.
-# The first version of this guard guessed: it diffed `origin/$BRANCH` against
-# `HEAD` and called every path that changed a path this update rewrites. Measured
-# on capoy.ir, 17 Nov: the checkout held `M server/paper_trading.py`, and the log
-# announced "an edit on the box" over 760 files between 2.5.6 and 2.5.8 because
-# *everything* changed in that range. A guess that names the wrong files is worse
-# than no message: it sends the operator to protect a file nobody touched.
-#
-# So `git merge --ff-only --no-commit` is run — git's own code path for the
-# operation, and the same working-tree checks — and then `--abort`, which takes
-# HEAD and the index back. `--no-commit` matters: without it a clean checkout is
-# fast-forwarded right here, and `--check` would have moved HEAD before it printed
-# "nothing was changed". It refuses for the reasons git refuses (an edit the merge
-# would overwrite), and it does not care about untracked files or warm caches,
-# which this script has no business blocking a deploy over.
+PENDING_STASH=0
 GUARD_DIRTY=0
-GUARD="$(runas git -C "$APP_DIR" merge --ff-only --no-commit --no-stat "$REMOTE/$BRANCH" 2>&1)" \
+GUARD="$(runas git -C "$APP_DIR" read-tree --dry-run -m -u HEAD "$REMOTE_SHA" 2>&1)" \
   || GUARD_DIRTY=1
-runas git -C "$APP_DIR" merge --abort >/dev/null 2>&1 || true
-if [ -n "$BLOCKING" ] && [ "$GUARD_DIRTY" -eq 1 ]; then
-  printf '\n    the fast-forward is refused: the checkout has local changes to\n'
-  printf '    files this update would overwrite:\n'
-  printf '%s\n' "$BLOCKING" | sed 's/^/      /'
-  printf '    git said:\n'
-  printf '%s\n' "$GUARD" | sed 's/^/      | /'
-  if [ "$DO_RESET" -eq 1 ]; then
-    warn "--reset will DESTROY the changes listed above"
-  elif [ "$STASH_EDITS" -eq 1 ]; then
-    # Saved where the service can lose it only on purpose: a patch outside the
-    # checkout, plus a stash inside it. Nothing is discarded, and the log says
-    # where to find both.
-    STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-    PATCH="${DATA_DIR%/}/local-edits-${STAMP}.patch"
-    # The whole diff, not only the paths git complained about: a partial patch is
-    # worse than none when it is the record of somebody's edit.
-    runas git -C "$APP_DIR" diff > "$PATCH"
-    chmod 640 "$PATCH" 2>/dev/null || true
-    chown "$SERVICE_USER:$SERVICE_USER" "$PATCH" 2>/dev/null || true
-    printf '    the edit is saved to %s\n' "$PATCH"
-    printf '    and previewed here, so the deploy log carries it too:\n'
-    head -60 "$PATCH" | sed 's/^/      | /'
-    runas git -C "$APP_DIR" stash push --quiet -m "nobi update $STAMP (--keep-local-edits)" \
-      || die "could not stash the edits above. Nothing was changed."
-    warn "stashed. Read it back with: sudo -u $SERVICE_USER git -C $APP_DIR stash show -p stash@{0}"
-  elif [ "$ALLOW_DIRTY" -eq 1 ]; then
-    warn "--force was given over a checkout git will not fast-forward"
+
+# read-tree accepts overwriting ignored files. The actual update uses
+# --no-overwrite-ignore; reject possible ignored collisions here as well.
+# --directory collapses big ignored caches instead of listing every file.
+IGNORED_GUARD="$(runas python3 - "$APP_DIR" "$REMOTE_SHA" <<'PY'
+import os
+import subprocess
+import sys
+
+repo, target = sys.argv[1:]
+def paths(*args):
+    return set(filter(None, subprocess.check_output(
+        ["git", "-C", repo, *args]).split(b"\0")))
+
+targets = paths("ls-tree", "-r", "-z", "--name-only", target)
+ignored = {x.rstrip(b"/") for x in paths(
+    "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")}
+untracked = {x.rstrip(b"/") for x in paths(
+    "ls-files", "--others", "--exclude-standard", "--directory", "-z")}
+
+def prefixes(path):
+    parts = path.split(b"/")
+    return (b"/".join(parts[:i]) for i in range(1, len(parts) + 1))
+
+for label, candidates in (("ignored", ignored), ("untracked", untracked)):
+    collision = next((p for p in targets if any(q in candidates for q in prefixes(p))), None)
+    if collision is None:
+        collision = next((p for p in candidates if any(q in targets for q in prefixes(p))), None)
+    if collision is not None:
+        print(label + " path may be overwritten:", repr(os.fsdecode(collision)))
+        sys.exit(1)
+PY
+)" || { printf '%s\n' "$IGNORED_GUARD"; die "untracked/ignored path collision or failed preflight; checkout and stash unchanged"; }
+
+if [ -z "$REF" ] && ! runas git -C "$APP_DIR" merge-base --is-ancestor HEAD "$REMOTE_SHA"; then
+  die "history diverged; refusing a non-fast-forward update"
+fi
+
+if [ "$GUARD_DIRTY" -eq 1 ]; then
+  printf '    git preflight said:\n%s\n' "$GUARD"
+  if [ "$DO_CHECK" -eq 1 ]; then
+    die "refusing to update a checkout with local changes or colliding paths; --check never stashes or modifies them"
+  elif [ "$STASH_EDITS" -eq 1 ] && [ -n "$BLOCKING" ]; then
+    # Saving and stashing are deferred until after a requested backup. Even then,
+    # re-check after the stash: an untracked collision must never be discarded.
+    PENDING_STASH=1
+    warn "conflicting tracked edits will be saved and stashed after the backup step (if requested)"
   else
-    warn "save them: sudo -u $SERVICE_USER git -C $APP_DIR diff > ~/server-edits.patch"
-    die "refusing to update a checkout with local changes: git will not fast-forward
-    over the files above. Save the diff, stash it, or re-run with
-    --keep-local-edits to have this script save and stash it for you, or with
-    --reset to discard it deliberately."
+    die "refusing to update a checkout with local changes or colliding paths; review or use --keep-local-edits for tracked edits"
   fi
+elif [ -n "$BLOCKING" ]; then
+  printf '    local changes in files this update does not rewrite (kept):\n%s\n' "$BLOCKING"
 fi
-if [ -n "$BLOCKING" ] && [ "$GUARD_DIRTY" -eq 0 ]; then
-  # git took the dry run: those edits are in files this update does not rewrite,
-  # so the fast-forward keeps them. Blocking here is what stopped the 14 Nov
-  # release over a checkout whose only "change" was a warm cache.
-  printf '    local changes in files this update does not rewrite (kept):\n'
-  printf '%s\n' "$BLOCKING" | sed 's/^/      /'
-fi
-# Untracked leftovers are not work and not a merge conflict; say they are there
-# so an operator is not surprised by them later, and move on. git itself refuses
-# only the untracked paths the incoming tree would overwrite, and that refusal
-# arrives as a non-zero dry run above.
 LEFTOVER="$(printf '%s\n' "$STATUS" | grep '^?? ' || true)"
 if [ -n "$LEFTOVER" ]; then
-  printf '    untracked and harmless (not tracked, not in origin):\n'
-  printf '%s\n' "$LEFTOVER" | sed 's/^/      /'
+  printf '    untracked files (kept):\n%s\n' "$LEFTOVER"
 fi
 
 # Committed local work is invisible to `status --porcelain`, and `--reset` throws
@@ -381,15 +365,11 @@ if [ "${AHEAD:-0}" -gt 0 ]; then
   warn "$AHEAD local commit(s) on $BRANCH that origin does not have:"
   runas git -C "$APP_DIR" --no-pager log --oneline --no-decorate \
     "origin/$BRANCH..HEAD" | sed 's/^/      /'
-  if [ "$DO_RESET" -eq 1 ]; then
-    warn "--reset will DISCARD the commit(s) listed above"
-  else
-    warn "they stay where they are: a fast-forward cannot include them"
-  fi
+  warn "inspect these commits before proceeding; a fast-forward cannot discard them"
 fi
 
 if [ "$DO_CHECK" -eq 1 ]; then
-  step "--check: nothing was changed"
+  step "--check: checkout and stash unchanged (git fetch may update refs)"
   printf '    to apply: sudo bash %s\n' "$(basename "$0")"
   exit 0
 fi
@@ -453,6 +433,34 @@ if [ "$DO_BACKUP" -eq 1 ]; then
   warn "this is a snapshot, not a tested restore. Keep a copy somewhere else too."
 fi
 
+# Refuse an intervening HEAD change instead of updating the wrong starting tree.
+[ "$(runas git -C "$APP_DIR" rev-parse HEAD)" = "$OLD_SHA" ] \
+  || die "HEAD changed after preflight; stop and inspect before retrying"
+if [ "$VENV_NEEDS_CHOWN" -eq 1 ]; then
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.venv"
+  printf '    venv ownership fixed after backup step\n'
+fi
+
+# If requested, preserve conflicting tracked edits only AFTER the state backup.
+# `--check` has already returned above and never reaches this block.
+if [ "$PENDING_STASH" -eq 1 ]; then
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+  PATCH="$(mktemp "${DATA_DIR%/}/local-edits-${STAMP}-XXXXXXXX.patch")" || die "cannot create patch"
+  chmod 600 "$PATCH"
+  runas git -C "$APP_DIR" diff --binary HEAD > "$PATCH" || die "cannot save local patch; no stash performed"
+  chown "$SERVICE_USER" "$PATCH" || die "cannot give patch to service user; no stash performed"
+  STASH_BEFORE="$(runas git -C "$APP_DIR" rev-parse -q --verify refs/stash 2>/dev/null || true)"
+  runas git -C "$APP_DIR" stash push --quiet -m "nobi update $STAMP (--keep-local-edits)" \
+    || die "could not stash edits; saved patch retained at $PATCH"
+  STASH_AFTER="$(runas git -C "$APP_DIR" rev-parse -q --verify refs/stash 2>/dev/null || true)"
+  [ -n "$STASH_AFTER" ] && [ "$STASH_AFTER" != "$STASH_BEFORE" ] \
+    || die "stash did not create a new entry; saved patch retained at $PATCH"
+  printf '    local edits saved in %s and stash %s\n' "$PATCH" "$STASH_AFTER"
+  warn "the stash is not automatically reapplied; review it before applying"
+  GUARD="$(runas git -C "$APP_DIR" read-tree --dry-run -m -u HEAD "$REMOTE_SHA" 2>&1)" \
+    || die "checkout still conflicts after stash: $GUARD; edits remain in $PATCH and stash $STASH_AFTER"
+fi
+
 # --------------------------------------------------------------------------- #
 # 6. The update itself
 # --------------------------------------------------------------------------- #
@@ -461,20 +469,13 @@ step "updating the checkout"
 # test does not apply to it: a detached checkout of the exact tag is the whole
 # point. Everything else keeps the branch behaviour it had.
 if [ -n "$REF" ]; then
-  runas git -C "$APP_DIR" checkout --quiet --detach "$REMOTE_SHA" \
-    || die "cannot check out $REF ($REMOTE_SHA). Nothing was changed past this point."
+  runas git -C "$APP_DIR" checkout --no-overwrite-ignore --quiet --detach "$REMOTE_SHA" \
+    || die "cannot check out $REF ($REMOTE_SHA); inspect checkout and any saved stash"
   printf '    checked out %s at %s (detached)\n' "$REF" "${REMOTE_SHA:0:7}"
-elif [ "$DO_RESET" -eq 1 ]; then
-  # The documented path for a fork or a branch deployment: `pull --ff-only`
-  # cannot fast-forward a diverged history.
-  runas git -C "$APP_DIR" reset --hard "origin/$BRANCH" >/dev/null
-  runas git -C "$APP_DIR" clean -fd \
-    -e .venv -e '*.db' -e '*.db-*' -e '*.sqlite*' -e '*.token' -e '*.jsonl' \
-    >/dev/null 2>&1 || warn "git clean reported something; the data lives in $DATA_DIR, not here"
-  printf '    reset to origin/%s\n' "$BRANCH"
+
 else
-  runas git -C "$APP_DIR" merge --ff-only "origin/$BRANCH" >/dev/null \
-    || die "fast-forward refused — history has diverged. Re-run with --reset, or inspect
+  runas git -C "$APP_DIR" merge --no-overwrite-ignore --ff-only "$REMOTE_SHA" >/dev/null \
+    || die "fast-forward refused — history has diverged. Inspect and preserve local work before manual recovery
     with: sudo -u $SERVICE_USER git -C $APP_DIR log --oneline --graph --all | head -30"
   printf '    fast-forwarded to %s\n' "$(runas git -C "$APP_DIR" rev-parse --short HEAD)"
 fi
