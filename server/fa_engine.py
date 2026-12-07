@@ -191,17 +191,30 @@ class FAEngine:
     async def _llama_protocols(self) -> list:
         if _LLAMA_CACHE["data"] is not None and (time.time() - _LLAMA_CACHE["ts"]) < SHARED_TTL_S:
             return _LLAMA_CACHE["data"]
-        if self._is_circuit_open("defillama"):
-            raise RuntimeError("DefiLlama circuit open")
-        c = await self._ensure()
-        r = await c.get(f"{LLAMA_BASE}/protocols")
-        if not r.is_success:
+        def stale_cache() -> list | None:
             if (_LLAMA_CACHE["data"] is not None
                     and time.time() - _LLAMA_CACHE["ts"] < SHARED_STALE_TTL_S):
                 _LLAMA_CACHE["degraded"] = True
                 return _LLAMA_CACHE["data"]
-            raise RuntimeError(f"DefiLlama HTTP {r.status_code}; no fresh cache")
-        _LLAMA_CACHE["data"] = r.json() or []
+            return None
+
+        if self._is_circuit_open("defillama"):
+            cached = stale_cache()
+            if cached is not None:
+                return cached
+            raise RuntimeError("DefiLlama circuit open; no usable cache")
+        try:
+            c = await self._ensure()
+            r = await c.get(f"{LLAMA_BASE}/protocols")
+            r.raise_for_status()
+            data = r.json() or []
+        except Exception:
+            self._trip_circuit("defillama")
+            cached = stale_cache()
+            if cached is not None:
+                return cached
+            raise
+        _LLAMA_CACHE["data"] = data
         _LLAMA_CACHE["ts"] = time.time()
         _LLAMA_CACHE["degraded"] = False
         return _LLAMA_CACHE["data"]
@@ -368,7 +381,7 @@ class FAEngine:
             ev["providers"]["static_profile"] = {"status": "fallback", "as_of": "unversioned-legacy-profile"}
         else:
             try:
-                if cg and not self._is_circuit_open("defillama"):
+                if cg:
                     chains = await self._llama_protocols()
                     expected_name = KNOWN_CG_IDS[base].replace("-", " ").casefold()
                     # Symbol-only matching can attach an unrelated protocol's TVL
@@ -399,7 +412,8 @@ class FAEngine:
             except Exception as e:
                 log.warning("defillama failed for %s: %s", symbol, e)
                 ev["providers"]["defillama"] = {"status": "unavailable", "error": str(e)[:180]}
-                self._trip_circuit("defillama")
+                if not self._is_circuit_open("defillama"):
+                    self._trip_circuit("defillama")
 
         try:
             fg = await self._listen_prices()

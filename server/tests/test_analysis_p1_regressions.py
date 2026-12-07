@@ -173,3 +173,76 @@ def test_scalar_and_series_stop_distance_follow_configured_k(monkeypatch, k):
         assert math.isfinite(sig["risk"]["atr"])
         assert sig["risk"]["stopDistance"] == pytest.approx(k * sig["risk"]["atr"])
         assert sig["risk"]["stopPct"] == round(k * sig["risk"]["atr"] / close.iloc[-1] * 100, 2)
+
+
+@pytest.mark.parametrize("age, expected_status, has_veto", [
+    (10, "live", True),
+    (100, "stale-cache", True),
+    (601, "unavailable", False),
+])
+def test_defillama_open_circuit_distinguishes_cached_data(monkeypatch, age, expected_status, has_veto):
+    monkeypatch.setattr(fa_engine.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(fa_engine, "_LLAMA_CACHE", {
+        "ts": 1000.0 - age, "data": [{"name": "ethereum", "tvl": 5e6}], "degraded": False,
+    })
+    eng = fa_engine.FAEngine()
+    eng._trip_circuit("defillama")
+
+    async def cg(_):
+        return {"market_data": {"market_cap": {"usd": 1e9}}}
+
+    async def fng():
+        return {"fg_value": 50}
+
+    class NeverNetwork:
+        async def get(self, *args, **kwargs):
+            raise AssertionError("open circuit must not call the network")
+
+    eng._client = NeverNetwork()
+    eng._cg_overview, eng._listen_prices = cg, fng
+    result = run(eng.score("ETHUSDT", usdt_premium_dev=None))
+    assert result.evidence["providers"]["defillama"]["status"] == expected_status
+    assert ("thin-tvl" in result.vetoes) is has_veto
+    assert ("onchain" in result.evidence["score_basis"]["available_components"]) is has_veto
+
+
+def test_defillama_transport_failure_uses_bounded_stale_cache(monkeypatch):
+    monkeypatch.setattr(fa_engine.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(fa_engine, "_LLAMA_CACHE", {
+        "ts": 900.0, "data": [{"name": "ethereum", "tvl": 5e6}], "degraded": False,
+    })
+    eng = fa_engine.FAEngine()
+
+    class FailedNetwork:
+        async def get(self, *args, **kwargs):
+            raise RuntimeError("simulated transport failure")
+
+    eng._client = FailedNetwork()
+    async def cg(_):
+        return {"market_data": {"market_cap": {"usd": 1e9}}}
+    async def fng():
+        return {"fg_value": 50}
+    eng._cg_overview, eng._listen_prices = cg, fng
+    result = run(eng.score("ETHUSDT", usdt_premium_dev=None))
+    assert result.evidence["providers"]["defillama"]["status"] == "stale-cache"
+    assert "thin-tvl" in result.vetoes
+
+
+def test_defillama_open_circuit_is_not_extended_on_each_unavailable_score(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(fa_engine.time, "monotonic", lambda: clock[0])
+    eng = fa_engine.FAEngine()
+    eng._trip_circuit("defillama")
+    original_deadline = eng._circuit_open_until["defillama"]
+
+    async def cg(_):
+        return {"market_data": {"market_cap": {"usd": 1e9}}}
+
+    async def fng():
+        return {"fg_value": 50}
+
+    eng._cg_overview, eng._listen_prices = cg, fng
+    clock[0] += 30
+    result = run(eng.score("ETHUSDT", usdt_premium_dev=None))
+    assert result.evidence["providers"]["defillama"]["status"] == "unavailable"
+    assert eng._circuit_open_until["defillama"] == original_deadline
