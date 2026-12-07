@@ -868,7 +868,7 @@
       : typeof s.last === 'number' && Number.isFinite(s.last) && s.last > 0 ? s.last : null;
     const r = s.risk || {};
     const dist = typeof r.stopDistance === 'number' && Number.isFinite(r.stopDistance) && r.stopDistance > 0 ? r.stopDistance
-      : typeof r.atr === 'number' && Number.isFinite(r.atr) && r.atr > 0 ? r.atr * 2 : null;
+      : null; // no configured distance: never guess k or invent stop/target levels
     // The ladder the server last published. A transient failure of the risk
     // read must not blank the targets, so the last good copy is kept.
     const caps = live.risk && live.risk.caps;
@@ -984,7 +984,7 @@
         <div class="nbx-mini-hbar"><i style="width:${v === null ? 0 : v}%"></i></div><b class="num text-end">${v === null ? '—' : faNum(v, 0)}</b></div>`;
     };
     const diagChip = (label, v, d) => `<span class="chip">${label} <b class="num">${typeof v === 'number' && Number.isFinite(v) ? faNum(v, d) : '—'}</b></span>`;
-    const atrPct = s.risk && typeof s.risk.stopPct === 'number' && Number.isFinite(s.risk.stopPct) ? s.risk.stopPct / 2 : null;
+    const atrPct = s.risk && typeof s.risk.atr === 'number' && Number.isFinite(s.risk.atr) && lv.px ? s.risk.atr / lv.px * 100 : null;
     return `
       <div data-sig-sym="${esc(s.symbol)}" data-sig-idx="${i}" tabindex="0" role="button"
            class="sig-row glass p-3.5 sm:p-4 cursor-pointer">

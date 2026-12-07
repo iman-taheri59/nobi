@@ -39,7 +39,7 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
   const frozen=JSON.stringify(list);Object.freeze(list);list.forEach(Object.freeze);
   fx.renderSignalsLive();
   eq(JSON.stringify(list),frozen,'display never mutates scan rows');
-  const btc=d.querySelector('[data-sig-sym="BTCIRT"]');ok(btc);
+  let btc=d.querySelector('[data-sig-sym="BTCIRT"]');ok(btc);
   const lv=[...btc.querySelectorAll('.sig-lv b')].map(b=>b.textContent.replace(/[\u2066-\u2069\u00a0]/g,' ').trim());
   eq(lv.length,4);
   ok(lv[0].includes('1,000'),'price = lastClose: '+lv[0]);
@@ -47,6 +47,18 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
   ok(lv[2].includes('1,048') && /\+4\.8[%٪]/.test(lv[2]),'TP1 = px + 1.2×dist: '+lv[2]);
   ok(lv[3].includes('1,080') && /\+8\.0[%٪]/.test(lv[3]),'TP2 = px + 2.0×dist: '+lv[3]);
   ok(btc.querySelector('.sig-ladder'),'ladder drawn when stop and price are known');
+  // A server configured for k=3 publishes 60, while ATR% stays 2%, not 3%.
+  live.ranked=[row('BTCIRT',{risk:{atr:20,stopDistance:60,stopPct:6}})];
+  live.signalSnapshot={rows:live.ranked,tf:'15m',received:nowS*1000,age:42,stale:false};
+  fx.renderSignalsLive();
+  const configured=d.querySelector('[data-sig-sym="BTCIRT"]');
+  ok([...configured.querySelectorAll('.sig-lv b')][1].textContent.includes('940'),'uses server-provided k=3 stop');
+  ok(/ATR%\s*2(?:\.0+)?/.test(configured.querySelector('[data-sig-evidence]').textContent),'ATR% is atr/price regardless of k');
+  live.ranked=[row('BTCIRT',{risk:{atr:20,stopPct:4}})];
+  live.signalSnapshot={rows:live.ranked,tf:'15m',received:nowS*1000,age:42,stale:false};
+  fx.renderSignalsLive();
+  eq([...d.querySelectorAll('[data-sig-sym="BTCIRT"] .sig-lv b')][1].textContent.trim(),'—','missing stopDistance never guesses 2×ATR');
+  live.ranked=list;live.signalSnapshot={rows:list,tf:'15m',received:nowS*1000,age:42,stale:false};fx.renderSignalsLive();btc=d.querySelector('[data-sig-sym="BTCIRT"]');
   // 2.5.6 — age counts from the bar's close: the newest closed 15m bar (stamped
   // now−900) finished just now, so it is "closed under 2 min ago", not "15 min ago".
   {const f=btc.querySelector('[data-sig-fresh]').textContent;

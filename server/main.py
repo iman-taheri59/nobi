@@ -1555,12 +1555,12 @@ async def rescan(tf: str = "15m", top: int = SCAN_TOP):
                 }
                 snap["fa_score"] = fa.score
                 snap["fa_fresh"] = fa.fresh
-                # A `fallback` profile is a hand-written number with no date
-                # (`as_of: unversioned-legacy-profile`). It is still shown, but
-                # it no longer buys 25 % of the verdict: the composite is built
-                # as if fundamentals were unavailable, and the basis says so.
-                # Vetoes still apply — they come from live inputs (premium).
-                fa_weighted = fa.evidence.get("profile") != "fallback"
+                # Only a live-origin, asset-specific CoinGecko profile can
+                # contribute FA to ranking. Static, missing or failed profiles
+                # remain visible, never a fabricated 25% score. A live-origin
+                # cached result is still eligible, with freshness disclosed.
+                # Independent measured vetoes continue to apply in every case.
+                fa_weighted = fa.evidence.get("profile") == "live"
                 snap["fa_weighted"] = fa_weighted
                 raw_composite, basis = _composite(
                     snap["score"], snap["liquidity_score"], fa.score if fa_weighted else None

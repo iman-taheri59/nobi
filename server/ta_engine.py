@@ -198,7 +198,7 @@ def ta_score(
         "direction": direction,
         "regime": regime,
         "components": comp,
-        "risk": {"atr": atr_val, "stopDistance": 2 * atr_val, "stopPct": round((2 * atr_val / close.iat[i]) * 100, 2)},
+        "risk": {"atr": atr_val, "stopDistance": RISK_K * atr_val, "stopPct": round((RISK_K * atr_val / close.iat[i]) * 100, 2)},
         "diagnostics": {
             "rsi": round(float(ri), 1) if not np.isnan(ri) else None,
             "adx": round(float(adx.iat[i]), 1) if not np.isnan(adx.iat[i]) else None,
@@ -343,8 +343,8 @@ def ta_score_series(
             },
             "risk": {
                 "atr": atr_val,
-                "stopDistance": 2 * atr_val,
-                "stopPct": round((2 * atr_val / c[i]) * 100, 2),
+                "stopDistance": RISK_K * atr_val,
+                "stopPct": round((RISK_K * atr_val / c[i]) * 100, 2),
             },
             "diagnostics": {
                 "rsi": round(float(ri), 1) if not np.isnan(ri) else None,
