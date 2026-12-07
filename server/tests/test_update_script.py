@@ -122,26 +122,13 @@ def test_it_never_writes_the_env_file() -> None:
 
 
 def test_it_never_touches_the_data_directory() -> None:
-    """journal.db, auth.db and the caches live outside the checkout on purpose.
+    """Destructive reset and clean are disabled rather than guessing excludes."""
+    code = _code_without_comments()
+    assert '"--reset is disabled:' in code
+    assert '"--force is disabled:' in code
+    assert 'clean -fd' not in code
+    assert not any(line.lstrip().startswith('rm -rf') for line in code.splitlines())
 
-    `git clean -fd` is the dangerous one: without the excludes it would delete
-    them, and `--reset` runs it.
-    """
-    text = _text()
-    assert "clean -fd" in text, "the --reset path should clean untracked files"
-    start = next(i for i, ln in enumerate(text.splitlines()) if "clean -fd" in ln)
-    # the command spans a backslash continuation; take it whole
-    clean_cmd = text.splitlines()[start]
-    i = start
-    while clean_cmd.rstrip().endswith("\\") and i + 1 < len(text.splitlines()):
-        i += 1
-        clean_cmd += " " + text.splitlines()[i].strip().lstrip("-e ")
-    for keep in ("*.db", "*.db-*", "*.jsonl", "*.token"):
-        assert keep in clean_cmd, f"git clean would delete {keep}"
-    for line in _code_without_comments().splitlines():
-        assert not line.lstrip().startswith("rm -rf"), (
-            "an update script has no reason to rm -rf anything"
-        )
 
 
 def test_the_backup_is_opt_in_not_automatic() -> None:
@@ -155,48 +142,24 @@ def test_the_backup_is_opt_in_not_automatic() -> None:
 # --------------------------------------------------------------------------- #
 
 def test_a_dirty_checkout_is_refused_not_warned_about() -> None:
-    """`git merge --ff-only` fails on a dirty tree, so the update dies anyway.
+    """Conflicts are checked non-mutatively against the actual target."""
+    code = _code_without_comments()
+    assert 'status --porcelain' in code
+    assert 'refusing to update a checkout with local changes' in code
+    assert 'read-tree --dry-run -m -u HEAD "$REMOTE_SHA"' in code
+    assert 'merge --ff-only --no-commit' not in code
+    assert code.index('refusing to update a checkout with local changes') < code.index('step "updating the checkout"')
 
-    Saying why — and offering stash, commit, or --reset — turns a confusing
-    fatal into a decision the operator can make. The decision itself is git's:
-    the guard runs the very merge the update would run and reads its answer,
-    instead of guessing from a file list. Measured on capoy.ir, 17 Nov: the
-    guess diffed the whole 2.5.6..2.5.8 range and announced 760 files as "an
-    edit on the box" over a single modified file.
-    """
-    text = _text()
-    assert 'status --porcelain' in text
-    assert "refusing to update a checkout with local changes" in text
-    # The question is asked of git, and the answer is variable, not a file list.
-    assert 'merge --ff-only --no-commit --no-stat "$REMOTE/$BRANCH"' in text
-    assert "GUARD_DIRTY=1" in text
-    # A guess that only names files this update rewrites must not come back.
-    assert "INCOMING=" not in text and "AT_RISK=" not in text
-    # The refusal must come before the merge that does the work.
-    assert text.find("refusing to update a checkout with local changes") < \
-        text.find('merge --ff-only "origin/$BRANCH" >/dev/null')
 
 
 def test_untracked_files_are_not_mistaken_for_a_dirty_checkout() -> None:
-    """A pip or pytest cache is not work, and `git pull` does not care about it.
-
-    Measured on a scratch clone: a checkout holding `.cache/` and `untracked.txt`
-    fast-forwards cleanly, while a *modified tracked* file aborts the merge with
-    "Please commit your changes or stash them". `status --porcelain` prints both
-    with the same command, so the guard has to separate them — otherwise the
-    first cache directory an install grows blocks every update after it.
-    """
+    """Unrelated untracked files remain; Git rejects collisions."""
     code = _code_without_comments()
-    assert "grep -v '^?? '" in code, "tracked changes must be told from untracked ones"
-    assert "untracked and harmless" in code
-    # The collision case (an untracked path the incoming tree would write) needs
-    # no separate scan any more: git refuses that merge itself, and its answer is
-    # what the guard reads.
-    assert "merge --ff-only --no-commit --no-stat" in code
-    assert "cat-file -e" not in code, (
-        "re-implementing git's overwrite rules is how the guard grew a second, "
-        "wrong opinion about which files are at risk"
-    )
+    assert "grep -v '^?? '" in code
+    assert 'untracked files (kept)' in code
+    assert 'read-tree --dry-run -m -u HEAD "$REMOTE_SHA"' in code
+    assert '--no-overwrite-ignore' in code
+
 
 
 def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
@@ -211,7 +174,7 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
         pytest.skip("the update script is bash; running it needs a POSIX shell")
 
     text = _text()
-    marker = 'STATUS="$(runas git -C "$APP_DIR" status --porcelain'
+    marker = 'STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain'
     assert marker in text
     start = text.index(marker)
     end = text.index("\nfi\n", text.index('LEFTOVER="$(', start)) + len("\nfi\n")
@@ -235,13 +198,17 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
         return subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
                               capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
+    def head_remote() -> str:
+        return subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/main"], check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+
     def run_guard() -> str:
         harness = (
             'runas() { "$@"; }\n'
             'warn() { printf "WARN %s\\n" "$*"; }\n'
             'die() { printf "DIE %s\\n" "$*" >&2; exit 1; }\n'
             f'APP_DIR={str(clone)!r}\nBRANCH=main\nREMOTE=origin\nDO_RESET=0\n'
-            "ALLOW_DIRTY=0\nASSUME_YES=1\nSTASH_EDITS=0\n" + guard
+            "ALLOW_DIRTY=0\nASSUME_YES=1\nSTASH_EDITS=0\nDO_CHECK=1\nREF=vtest\n"
+            + f'REMOTE_SHA={head_remote()}\n' + guard
         )
         proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True,
                               encoding="utf-8", timeout=120)
@@ -252,7 +219,7 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
     (clone / ".cache" / "junk").write_text("x", encoding="utf-8")
     first = run_guard()
     assert "DIE" not in first, first
-    assert "untracked and harmless" in first, first
+    assert "untracked files (kept)" in first, first
 
     # the same clone with a *tracked* modification must still be refused —
     # unless the incoming change leaves that file alone, in which case git
@@ -260,7 +227,7 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
     (clone / "keep.txt").write_text("edited by hand\n", encoding="utf-8")
     second = run_guard()
     assert "DIE" not in second, second
-    assert "does not rewrite (kept)" in second, second
+    assert "does not rewrite" in second, second
     assert "keep.txt" in second, "the run still has to say what it found"
     assert head() == subprocess.run(
         ["git", "-C", str(upstream), "rev-parse", "HEAD"], capture_output=True,
@@ -278,7 +245,7 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
     blocked = run_guard()
     assert "refusing to update a checkout with local changes" in blocked, blocked
     assert "keep.txt" in blocked, "the refusal must name the file it is protecting"
-    assert "git said:" in blocked, "the operator needs git's own words, not mine"
+    assert "git preflight said:" in blocked, "the operator needs git's own words, not mine"
 
     # an untracked path that origin would write is refused by git itself, and the
     # operator is told which path — from git, not from a second opinion
@@ -292,6 +259,9 @@ def test_a_real_install_with_only_a_cache_directory_still_updates(tmp_path):
     (clone / "landing.txt").write_text("mine\n", encoding="utf-8")
     third = run_guard()
     assert "landing.txt" in third, third
+
+
+
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the update script is bash")
@@ -390,7 +360,8 @@ def test_local_commits_are_counted_before_reset_discards_them() -> None:
     text = _text()
     assert "rev-list --count" in text
     assert "origin/$BRANCH..HEAD" in text
-    assert "will DISCARD the commit(s) listed above" in text
+    assert "--reset is disabled" in text
+    assert "history diverged; refusing a non-fast-forward update" in text
 
 
 def test_the_fast_forward_refusal_names_the_way_out() -> None:
@@ -443,16 +414,13 @@ def test_the_version_the_service_reports_is_compared_to_the_checkout() -> None:
 
 
 def test_check_shows_what_would_land_and_changes_nothing() -> None:
-    text = _text()
-    assert "--check" in text
-    assert "nothing was changed" in text
-    # The checkout is only moved after the --check exit — and the guard's own
-    # merge is `--no-commit` + `--abort`, so the question can be asked without
-    # answering it. A plain `merge --ff-only` there fast-forwarded a clean
-    # checkout before `--check` printed "nothing was changed".
-    assert text.find("--check: nothing was changed") < text.find('merge --ff-only "origin/$BRANCH"')
-    assert "merge --ff-only --no-commit" in text
-    assert "merge --abort" in text
+    """Fetch may update refs; checkout, index, stash and worktree stay unchanged."""
+    code = _code_without_comments()
+    assert '--check: checkout and stash unchanged (git fetch may update refs)' in code
+    assert code.index('--check: checkout and stash unchanged') < code.index('step "updating the checkout"')
+    assert 'read-tree --dry-run -m -u HEAD "$REMOTE_SHA"' in code
+    assert 'merge --abort' not in code
+
 
 
 def test_an_already_current_install_is_a_noop() -> None:
@@ -531,15 +499,11 @@ def test_the_service_check_asks_systemd_not_a_grep() -> None:
 
 
 def test_pip_runs_as_the_service_user_not_as_root() -> None:
-    """A root-owned file in the venv breaks the *next* update with EACCES.
+    code = _code_without_comments()
+    assert '! -user "$SERVICE_USER"' in code
+    assert 'runas "$APP_DIR/.venv/bin/python" -m pip' in code
+    assert code.index('step "backing up the state databases"') < code.index('chown -R "$SERVICE_USER:$SERVICE_USER"')
 
-    That reads as "the update broke" when the cause is ownership, so the script
-    repairs it up front instead.
-    """
-    text = _text()
-    assert "runas" in text
-    assert '! -user "$SERVICE_USER"' in text
-    assert "an earlier pip ran as root" in text
 
 
 def _bash_snippet(snippet: str, tmp_path, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -650,7 +614,7 @@ def test_the_release_tag_can_pin_the_checkout():
     code = _code_without_comments()
     assert "--ref)" in code, "no way to pin the checkout to a tag"
     assert "REF" in code
-    assert "checkout --quiet --detach" in code, "the ref never changes HEAD"
+    assert "checkout --no-overwrite-ignore --quiet --detach" in code, "the ref never changes HEAD"
     assert 'if [ -n "$REF" ] && [ "$NEW_SHA" != "$REMOTE_SHA" ]' in code
     # The tag is fetched by name; the extra `--tags` came off, because on a host
     # whose tags have been re-pointed it fails with "would clobber existing tag"
@@ -826,11 +790,11 @@ def test_product_code_the_update_rewrites_is_not_overwritten_even_with_yes(tmp_p
         pytest.skip("the update script is bash; running it needs a POSIX shell")
 
     text = _text()
-    start = text.index('STATUS="$(runas git -C "$APP_DIR" status --porcelain')
+    start = text.index('STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain')
     end = text.index("\nfi\n", text.index('LEFTOVER="$(', start)) + len("\nfi\n")
     guard = text[start:end]
     assert "GUARD_DIRTY=1" in guard
-    assert 'merge --ff-only --no-commit --no-stat "$REMOTE/$BRANCH"' in guard
+    assert 'read-tree --dry-run -m -u HEAD "$REMOTE_SHA"' in guard
     assert "--keep-local-edits" in _code_without_comments(), (
         "an unattended run needs a way to save the edit instead of dying on it"
     )
@@ -866,7 +830,9 @@ def test_product_code_the_update_rewrites_is_not_overwritten_even_with_yes(tmp_p
             'die() { printf "DIE %s\\n" "$*" >&2; exit 1; }\n'
             f'APP_DIR={str(clone)!r}\nBRANCH=main\nREMOTE=origin\nDO_RESET={reset}\n'
             f'ALLOW_DIRTY={force}\nASSUME_YES=1\nSTASH_EDITS={keep}\n'
-            f'DATA_DIR={str(data)!r}\nSERVICE_USER={os.environ.get("USER", "user")!r}\n' + guard
+            f'DATA_DIR={str(data)!r}\nSERVICE_USER={os.environ.get("USER", "user")!r}\n'
+            'DO_CHECK=0\nREF=vtest\n'
+            + f'REMOTE_SHA={subprocess.check_output(["git", "-C", str(clone), "rev-parse", "origin/main"], text=True, encoding="utf-8").strip()}\n' + guard
         )
         proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True,
                               encoding="utf-8", timeout=120)
@@ -879,32 +845,18 @@ def test_product_code_the_update_rewrites_is_not_overwritten_even_with_yes(tmp_p
     assert "paper_trading.py" in refused
     assert "keep-local-edits" in refused, "the refusal has to offer the way out"
 
-    # --keep-local-edits saves the edit to a patch, previews it, and stashes it.
+    # In real mode, this only plans a stash; backup must run first.
     kept = run_guard(keep=1)
     assert "DIE" not in kept, kept
-    patches = list(data.glob("local-edits-*.patch"))
-    assert patches, kept
-    assert "hand edit" in patches[0].read_text(encoding="utf-8")
-    assert "hand edit" in kept, "the diff belongs in the deploy log, not only on disk"
-    status = subprocess.run(["git", "-C", str(clone), "status", "--porcelain"],
-                            capture_output=True, text=True, encoding="utf-8").stdout
-    assert "paper_trading.py" not in status, "the edit is stashed, not still in the way"
-    # put the checkout back the way it was for the two paths below
-    subprocess.run(["git", "-C", str(clone), "stash", "drop", "--quiet"], capture_output=True)
-    (clone / "server" / "paper_trading.py").write_text("equity = 1  # hand edit\n", encoding="utf-8")
-
-    # --force is informed consent, and it says what it is doing.
-    forced = run_guard(force=1)
-    assert "DIE" not in forced, forced
-    assert "--force was given" in forced, forced
-
-    # --reset is the fork/branch path: it destroys, and has to say so.
-    reset = run_guard(reset=1)
-    assert "DIE" not in reset, reset
-    assert "DESTROY" in reset, reset
+    assert "after the backup step" in kept
+    assert not list(data.glob("local-edits-*.patch"))
+    assert "hand edit" in (clone / "server" / "paper_trading.py").read_text(encoding="utf-8")
+    assert not subprocess.check_output(["git", "-C", str(clone), "stash", "list"], text=True, encoding="utf-8").strip()
 
 
-def test_a_backtest_report_does_not_block_a_deploy(tmp_path):
+
+
+def test_a_committed_backtest_report_preserved_when_history_diverges(tmp_path):
     """Artefacts a running install writes are not "local work".
 
     `server/backtest_reports/*.json` is written by the Backtest page. The
@@ -917,7 +869,7 @@ def test_a_backtest_report_does_not_block_a_deploy(tmp_path):
         pytest.skip("the update script is bash; running it needs a POSIX shell")
 
     text = _text()
-    start = text.index('STATUS="$(runas git -C "$APP_DIR" status --porcelain')
+    start = text.index('STATUS="$(runas git -C "$APP_DIR" --no-optional-locks status --porcelain')
     end = text.index("\nfi\n", text.index("LEFTOVER=", start)) + len("\nfi\n")
     guard = text[start:end]
 
@@ -956,14 +908,17 @@ def test_a_backtest_report_does_not_block_a_deploy(tmp_path):
         'warn() { printf "WARN %s\\n" "$*"; }\n'
         'die() { printf "DIE %s\\n" "$*" >&2; exit 1; }\n'
         f'APP_DIR={str(clone)!r}\nBRANCH=main\nDO_RESET=0\nALLOW_DIRTY=0\nASSUME_YES=1\n'
-        f'OLD_SHA={old_sha}\nREMOTE_SHA={new_sha}\n' + guard
+        f'OLD_SHA={old_sha}\nREMOTE_SHA={new_sha}\nREF=\nDO_CHECK=1\nSTASH_EDITS=0\n' + guard
     )
     proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True,
                           encoding="utf-8", timeout=120)
     out = proc.stdout + proc.stderr
-    assert "DIE" not in out, out
-    # A committed report is not an edit at all, so the run says nothing about it.
-    assert "backtest_reports" not in out, out
+    assert "DIE" in out and "history diverged" in out, out
+    assert report.read_text(encoding="utf-8") == '{"trades": []}\n'
+    assert subprocess.check_output(["git", "-C", str(clone), "show", "HEAD:server/backtest_reports/RUNUSDT-1h-123.json"], text=True, encoding="utf-8").strip() == '{"trades": []}'
+
+
+
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the gate is run by a bash step on Linux")
