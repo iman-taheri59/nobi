@@ -103,6 +103,23 @@ def _fng_severe_max_from_env() -> int:
 
 FNG_SEVERE_MAX = _fng_severe_max_from_env()
 
+
+def _fng_source_time(raw: Any, now: float) -> dict[str, Any]:
+    """Diagnostics only: source Unix seconds, never a trading freshness rule."""
+    if raw is None:
+        return {"source_timestamp": None, "source_time_status": "missing", "source_age_s": None}
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return {"source_timestamp": None, "source_time_status": "invalid", "source_age_s": None}
+    text = str(raw)
+    if not text.isascii() or not text.isdigit() or len(text) > 12:
+        return {"source_timestamp": None, "source_time_status": "invalid", "source_age_s": None}
+    timestamp = int(text)
+    if not 0 < timestamp <= 253402300799:
+        return {"source_timestamp": None, "source_time_status": "invalid", "source_age_s": None}
+    if timestamp > now:
+        return {"source_timestamp": timestamp, "source_time_status": "future", "source_age_s": None}
+    return {"source_timestamp": timestamp, "source_time_status": "valid", "source_age_s": round(now - timestamp, 1)}
+
 _FNG_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "degraded": False}
 SHARED_TTL_S = 60
 SHARED_STALE_TTL_S = 60 * 10  # stale data may degrade, never become timeless
@@ -237,7 +254,7 @@ class FAEngine:
             value = int(dat["value"])
             if not 0 <= value <= 100:
                 raise ValueError("Fear & Greed value outside 0..100")
-            _FNG_CACHE["data"] = {"fg_value": value}
+            _FNG_CACHE["data"] = {"fg_value": value, "source_time": _fng_source_time(dat.get("timestamp"), time.time())}
             _FNG_CACHE["ts"] = time.time()
             _FNG_CACHE["degraded"] = False
             return _FNG_CACHE["data"]
@@ -265,6 +282,17 @@ class FAEngine:
         if cache_key in FA_CACHE and (time.time() - FA_CACHE[cache_key][0]) < CACHE_TTL_S:
             cached_at, cached_res = FA_CACHE[cache_key]
             evidence = dict(cached_res.evidence)
+            # Keep cached evidence immutable while refreshing source age. The
+            # historic provider age_s remains the fetch-time snapshot for API compatibility.
+            providers = evidence.get("providers")
+            if isinstance(providers, dict) and isinstance(providers.get("fear_greed"), dict):
+                providers = dict(providers)
+                fng_provider = dict(providers["fear_greed"])
+                timestamp = fng_provider.get("source_timestamp")
+                if timestamp is not None:
+                    fng_provider.update(_fng_source_time(timestamp, time.time()))
+                providers["fear_greed"] = fng_provider
+                evidence["providers"] = providers
             evidence["cache"] = {
                 "cached": True,
                 "age_s": round(max(0.0, time.time() - cached_at), 1),
@@ -429,10 +457,14 @@ class FAEngine:
                     sen -= 10
                 available.add("sentiment")
                 ev["fear_greed"] = fgi
+                source_time = fg.get("source_time", _fng_source_time(None, time.time()))
+                if source_time.get("source_timestamp") is not None:
+                    source_time = _fng_source_time(source_time["source_timestamp"], time.time())
                 ev["providers"]["fear_greed"] = {
                     "status": "stale-cache" if _FNG_CACHE.get("degraded") else "live",
                     "age_s": round(max(0.0, time.time() - float(_FNG_CACHE["ts"] or 0)), 1),
                     "severe_max": FNG_SEVERE_MAX,
+                    **source_time,
                 }
         except Exception as e:
             ev["fear_greed"] = None
