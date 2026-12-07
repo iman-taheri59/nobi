@@ -19,7 +19,7 @@ async def _noop():
     return 0
 
 
-def _scan_with(monkeypatch, profile: str) -> dict:
+def _scan_with(monkeypatch, profile: str, vetoes=None) -> dict:
     monkeypatch.setitem(main._cached, "universe", [
         {"symbol": "BTCIRT", "last": 1.0, "vol24": 1e9, "vol24_usd": 10_000.0, "change24": 0.0, "closed": False},
         {"symbol": "USDTIRT", "last": 100_000.0, "vol24": 1e9, "vol24_usd": 10_000.0, "change24": 0.0, "closed": False},
@@ -38,7 +38,7 @@ def _scan_with(monkeypatch, profile: str) -> dict:
 
     async def fake_fa(symbol, **kw):
         return FAResult(score=90.0, market=90, tokenomics=90, onchain=90, sentiment=90, macro=90,
-                        vetoes=[], evidence={"profile": profile}, fresh=(profile == "live"))
+                        vetoes=list(vetoes or []), evidence={"profile": profile}, fresh=(profile == "live"))
 
     monkeypatch.setattr(main.client, "get_candles_ex", fake_candles)
     monkeypatch.setattr(main.FA_ENGINE, "score", fake_fa)

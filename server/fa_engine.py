@@ -160,7 +160,7 @@ class FAEngine:
         self._factory = session_factory or (lambda: httpx.AsyncClient(timeout=httpx.Timeout(4.0)))
         self._client: httpx.AsyncClient | None = None
         self._last_err: str | None = None
-        self._circuit_open_until: float = 0.0
+        self._circuit_open_until: dict[str, float] = {}
 
     async def _ensure(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -172,16 +172,17 @@ class FAEngine:
             await self._client.aclose()
             self._client = None
 
-    def _is_circuit_open(self) -> bool:
-        return time.monotonic() < self._circuit_open_until
+    def _is_circuit_open(self, provider: str) -> bool:
+        return time.monotonic() < self._circuit_open_until.get(provider, 0.0)
 
-    def _trip_circuit(self, duration_s: float = 180.0) -> None:
-        self._circuit_open_until = time.monotonic() + duration_s
+    def _trip_circuit(self, provider: str, duration_s: float = 180.0) -> None:
+        # Independent failures must not silence a healthy, unrelated provider.
+        self._circuit_open_until[provider] = time.monotonic() + duration_s
 
     # ---------- data fetchers ----------
     async def _cg_overview(self, cg_id: str) -> dict:
-        if self._is_circuit_open():
-            raise RuntimeError("FA circuit open")
+        if self._is_circuit_open("coingecko"):
+            raise RuntimeError("CoinGecko circuit open")
         c = await self._ensure()
         r = await c.get(f"{CG_BASE}/coins/{cg_id}", params={"localization": "false", "tickers": "false"})
         r.raise_for_status()
@@ -190,8 +191,8 @@ class FAEngine:
     async def _llama_protocols(self) -> list:
         if _LLAMA_CACHE["data"] is not None and (time.time() - _LLAMA_CACHE["ts"]) < SHARED_TTL_S:
             return _LLAMA_CACHE["data"]
-        if self._is_circuit_open():
-            raise RuntimeError("FA circuit open")
+        if self._is_circuit_open("defillama"):
+            raise RuntimeError("DefiLlama circuit open")
         c = await self._ensure()
         r = await c.get(f"{LLAMA_BASE}/protocols")
         if not r.is_success:
@@ -209,10 +210,12 @@ class FAEngine:
         """Fear & Greed, with no fabricated neutral reading on an outage."""
         if _FNG_CACHE["data"] is not None and (time.time() - _FNG_CACHE["ts"]) < SHARED_TTL_S:
             return _FNG_CACHE["data"]
-        if self._is_circuit_open():
-            return (_FNG_CACHE["data"]
-                    if _FNG_CACHE["data"] is not None
-                    and time.time() - _FNG_CACHE["ts"] < SHARED_STALE_TTL_S else None)
+        if self._is_circuit_open("fear_greed"):
+            if (_FNG_CACHE["data"] is not None
+                    and time.time() - _FNG_CACHE["ts"] < SHARED_STALE_TTL_S):
+                _FNG_CACHE["degraded"] = True
+                return _FNG_CACHE["data"]
+            return None
         try:
             c = await self._ensure()
             r = await c.get("https://api.alternative.me/fng/", params={"limit": 1})
@@ -226,7 +229,7 @@ class FAEngine:
             _FNG_CACHE["degraded"] = False
             return _FNG_CACHE["data"]
         except Exception:
-            self._trip_circuit()
+            self._trip_circuit("fear_greed")
             if (_FNG_CACHE["data"] is not None
                     and time.time() - _FNG_CACHE["ts"] < SHARED_STALE_TTL_S):
                 _FNG_CACHE["degraded"] = True
@@ -278,7 +281,7 @@ class FAEngine:
         used_fallback = False
 
         try:
-            if cg and not self._is_circuit_open():
+            if cg and not self._is_circuit_open("coingecko"):
                 ov = await self._cg_overview(cg)
                 md = ov.get("market_data", {})
                 mcap = md.get("market_cap", {}).get("usd") or 0
@@ -329,7 +332,7 @@ class FAEngine:
                 used_fallback = True
         except Exception as e:
             self._last_err = str(e)
-            self._trip_circuit()
+            self._trip_circuit("coingecko")
             used_fallback = True
             ev["providers"]["coingecko"] = {"status": "failed", "error": str(e)[:180]}
 
@@ -365,7 +368,7 @@ class FAEngine:
             ev["providers"]["static_profile"] = {"status": "fallback", "as_of": "unversioned-legacy-profile"}
         else:
             try:
-                if cg and not self._is_circuit_open():
+                if cg and not self._is_circuit_open("defillama"):
                     chains = await self._llama_protocols()
                     expected_name = KNOWN_CG_IDS[base].replace("-", " ").casefold()
                     # Symbol-only matching can attach an unrelated protocol's TVL
@@ -376,28 +379,27 @@ class FAEngine:
                         None,
                     )
                     tvl = float((match or {}).get("tvl") or 0)
-                    if match and tvl > 0:
+                    if match and math.isfinite(tvl) and tvl > 0:
                         onc = 40 + min(60, math.log10(tvl + 1) * 18)
                         ev["tvl"] = tvl
                         ev["tvl_protocol"] = match.get("name")
                         if tvl <= 1e7:
                             vetoes.append("thin-tvl")
+                        available.add("onchain")
+                        if base in {"BTC", "LTC", "DOGE"}:
+                            onc += 12
+                            ev["pow_bonus"] = True
                     else:
-                        onc = 55
                         ev["tvl"] = None
-                    available.add("onchain")
                     age = max(0.0, time.time() - float(_LLAMA_CACHE["ts"] or 0))
                     ev["providers"]["defillama"] = {
                         "status": "stale-cache" if _LLAMA_CACHE.get("degraded") else "live",
                         "age_s": round(age, 1),
                     }
-                    if base in {"BTC", "LTC", "DOGE"}:
-                        onc += 12
-                        ev["pow_bonus"] = True
             except Exception as e:
                 log.warning("defillama failed for %s: %s", symbol, e)
                 ev["providers"]["defillama"] = {"status": "unavailable", "error": str(e)[:180]}
-                self._trip_circuit()
+                self._trip_circuit("defillama")
 
         try:
             fg = await self._listen_prices()
