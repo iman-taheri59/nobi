@@ -16,7 +16,7 @@ starlette==1.10.0
 # reported 28 advisories against the 2024-era pins. See docs/SECURITY-NOTES.md.
 # Live execution remains disabled; this dependency only provides the isolated
 # Ed25519 signer in nobitex_signing.py (ADR-0028).
-cryptography==50.0.2
+cryptography==51.0.1
 # redis==5.2.1
 # sqlalchemy==2.0.36
 # asyncpg==0.30.0
