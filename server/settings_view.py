@@ -236,7 +236,7 @@ def providers(upstream: dict[str, Any] | None = None) -> dict[str, Any]:
         "defillama": {"kind": "fundamentals", "configured": True,
                       "note": "protocol TVL; no key required"},
         "fear_greed": {"kind": "sentiment", "configured": True,
-                       "note": "alternative.me; one request per scan"},
+                       "note": "alternative.me; informational only: excluded from scoring and vetoes"},
         "telegram": {"kind": "notifications", **notify.status()},
         "coverage": {"value": cov, "checked_at": int(now)},
     }

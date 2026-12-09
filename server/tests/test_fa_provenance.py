@@ -18,7 +18,8 @@ def isolated_fa(monkeypatch):
     monkeypatch.setattr(fa_engine, "FA_CACHE", {})
     monkeypatch.setattr(fa_engine, "VETO_CACHE", {})
     monkeypatch.setattr(fa_engine, "_LLAMA_CACHE", {"ts": 0.0, "data": None, "degraded": False})
-    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {"ts": 0.0, "data": None, "degraded": False})
+    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {"ts": 0.0, "data": None, "degraded": False,
+                                                   "retry_after": 0.0, "refreshing": False})
     eng = fa_engine.FAEngine()
     calls = {"cg": 0, "llama": 0, "fng": 0}
 
@@ -120,23 +121,26 @@ def test_parse_fng_severe_max_accepts_ints_and_rejects_garbage():
             fa_engine.parse_fng_severe_max(bad)
 
 
-def test_extreme_fear_veto_respects_the_configured_severe_max(isolated_fa, monkeypatch):
+def test_fng_threshold_is_diagnostic_and_never_creates_veto(isolated_fa, monkeypatch):
     eng, _ = isolated_fa
 
     async def fng12():
         return {"fg_value": 12}
 
     eng._listen_prices = fng12
-
     monkeypatch.setattr(fa_engine, "FNG_SEVERE_MAX", 15)
-    tight = run(eng.score("BTC"))
-    assert "extreme-fear" in tight.vetoes
-    assert tight.evidence["providers"]["fear_greed"]["severe_max"] == 15
-
+    first = run(eng.score("BTC"))
     monkeypatch.setattr(fa_engine, "FNG_SEVERE_MAX", 10)
-    loose = run(eng.score("BTC"))
-    assert "extreme-fear" not in loose.vetoes
-    assert loose.evidence["providers"]["fear_greed"]["severe_max"] == 10
+    second = run(eng.score("BTC"))
+
+    assert "extreme-fear" not in first.vetoes + second.vetoes
+    assert first.score == second.score
+    assert first.evidence["providers"]["fear_greed"]["severe_max"] == 15
+    assert second.evidence["providers"]["fear_greed"]["severe_max"] == 10
+    assert first.evidence["fear_greed_decision_use"] == "informational-only"
+    assert second.evidence["fear_greed_decision_use"] == "informational-only"
+    assert "sentiment" not in first.evidence["score_basis"]["available_components"]
+    assert "sentiment" not in second.evidence["score_basis"]["available_components"]
 
 
 def test_unavailable_fear_greed_reports_the_severe_max(isolated_fa):
@@ -149,4 +153,5 @@ def test_unavailable_fear_greed_reports_the_severe_max(isolated_fa):
     result = run(eng.score("BTC"))
     assert result.evidence["providers"]["fear_greed"]["status"] == "unavailable"
     assert result.evidence["providers"]["fear_greed"]["severe_max"] == fa_engine.FNG_SEVERE_MAX
+    assert result.evidence["fear_greed_decision_use"] == "informational-only"
     assert "extreme-fear" not in result.vetoes
