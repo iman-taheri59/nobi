@@ -988,13 +988,16 @@ def test_the_npm_gate_fails_on_an_undocumented_high_advisory(tmp_path) -> None:
         pytest.skip("needs python3 on PATH")
 
     advisory = "GHSA-fc5q-39xc-vjpf"
-    report: dict[str, dict] = {"vulnerabilities": {
+    report: dict = {"vulnerabilities": {
         "picomatch": {"severity": "high", "via": [
             {"source": 1, "name": "picomatch",
              "url": f"https://github.com/advisories/{advisory}"}]},
         "@parcel/watcher": {"severity": "high", "via": ["picomatch"]},
         "eslint": {"severity": "low", "via": ["junk"]},
     }}
+    report["auditReportVersion"] = 2
+    report["metadata"] = {"vulnerabilities": {"info": 0, "low": 1, "moderate": 0,
+                                             "high": 2, "critical": 0, "total": 3}}
     path = tmp_path / "audit.json"
     path.write_text(json.dumps(report), encoding="utf-8")
 
