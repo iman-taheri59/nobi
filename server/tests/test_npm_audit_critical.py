@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,10 +19,18 @@ def _valid_report(vulnerabilities: dict) -> dict:
             "metadata": {"vulnerabilities": {**counts, "total": sum(counts.values())}}}
 
 
-def _run(tmp_path: Path, vulnerabilities: dict) -> subprocess.CompletedProcess:
+def _run_gate(args: list[str]) -> subprocess.CompletedProcess[str]:
+    # The gate prints Unicode notices. Force child stdout/stderr to UTF-8 so
+    # Windows' legacy console code page cannot break the parent's UTF-8 decode.
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", env=env)
+
+
+def _run(tmp_path: Path, vulnerabilities: dict) -> subprocess.CompletedProcess[str]:
     report = tmp_path / "audit.json"
     report.write_text(json.dumps(_valid_report(vulnerabilities)), encoding="utf-8")
-    return subprocess.run([sys.executable, str(GATE), str(report)], capture_output=True, text=True, encoding="utf-8")
+    return _run_gate([sys.executable, str(GATE), str(report)])
 
 
 def _advisory(identifier: str) -> dict:
@@ -54,13 +63,13 @@ def test_lower_severities_do_not_block(tmp_path):
     assert result.returncode == 0
 
 
-def _run_report(tmp_path: Path, report: object, *, failed: bool = True) -> subprocess.CompletedProcess:
+def _run_report(tmp_path: Path, report: object, *, failed: bool = True) -> subprocess.CompletedProcess[str]:
     path = tmp_path / "audit.json"
     path.write_text(json.dumps(report), encoding="utf-8")
     args = [sys.executable, str(GATE), str(path)]
     if failed:
         args.append("--audit-failed")
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8")
+    return _run_gate(args)
 
 
 def test_npm_error_is_never_a_clean_report(tmp_path):
