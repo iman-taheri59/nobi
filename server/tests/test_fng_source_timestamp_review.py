@@ -1,8 +1,8 @@
 # mypy: check_untyped_defs = False
-"""Offline F&G source-time characterization and proposed visibility contract.
+"""Offline diagnostics-only tests for F&G source timestamps.
 
-These tests cover diagnostics only, NOT an agreed strategy or expiry policy.
-No assertion changes scoring, thresholds or vetoes.
+Provider observation time is reported separately from local fetch age; neither
+F&G values nor timestamp metadata affects score inputs or vetoes.
 """
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ def clean(monkeypatch):
     monkeypatch.setattr(fa_engine.time, "time", lambda: NOW)
     monkeypatch.setattr(fa_engine, "FA_CACHE", {})
     monkeypatch.setattr(fa_engine, "VETO_CACHE", {})
-    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {"ts": 0.0, "data": None, "degraded": False})
+    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {
+        "ts": 0.0, "data": None, "degraded": False,
+        "retry_after": 0.0, "refreshing": False,
+    })
     monkeypatch.setattr(fa_engine, "_LLAMA_CACHE", {"ts": 0.0, "data": None, "degraded": False})
 
 
@@ -53,113 +56,108 @@ class OfflineClient:
 
 def score_with(row):
     eng = fa_engine.FAEngine()
-    eng._client = OfflineClient(row)
+    if row is not None:
+        eng._client = OfflineClient(row)
 
     async def cg(_):
-        return {"market_data": {"market_cap": {"usd": 1e9}}}
+        return {"market_data": {"market_cap": {"usd": 1e9}, "fully_diluted_valuation": {"usd": 2e9}}}
 
     async def llama():
         return []
 
     eng._cg_overview, eng._llama_protocols = cg, llama
-    return asyncio.run(eng.score("ETHUSDT", usdt_premium_dev=None))
+
+    async def exercise():
+        if row is not None:
+            await eng._refresh_fng_once()
+        return await eng.score("ETHUSDT", usdt_premium_dev=None)
+
+    return asyncio.run(exercise())
 
 
-def test_old_source_data_currently_appears_live_and_can_veto():
+def reset_caches(monkeypatch):
+    monkeypatch.setattr(fa_engine, "FA_CACHE", {})
+    monkeypatch.setattr(fa_engine, "VETO_CACHE", {})
+    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {
+        "ts": 0.0, "data": None, "degraded": False,
+        "retry_after": 0.0, "refreshing": False,
+    })
+    monkeypatch.setattr(fa_engine, "_LLAMA_CACHE", {"ts": 0.0, "data": None, "degraded": False})
+
+
+def test_old_source_time_is_visible_but_fng_is_not_a_score_or_veto_input(monkeypatch):
     result = score_with(sample("946684800"))  # 2000-01-01 UTC
     provider = result.evidence["providers"]["fear_greed"]
     assert provider["status"] == "live"
-    assert provider["age_s"] == 0.0  # fetch/cache age, not observation age
+    assert provider["age_s"] == 0.0
     assert result.evidence["fear_greed"] == 8
-    assert "extreme-fear" in result.vetoes
     assert provider["source_timestamp"] == 946684800
     assert provider["source_age_s"] == NOW - 946684800
+    assert "extreme-fear" not in result.vetoes
+    assert "sentiment" not in result.evidence["score_basis"]["available_components"]
+
+    reset_caches(monkeypatch)
+    no_fng = score_with(None)
+    assert result.score == no_fng.score
+    assert result.vetoes == no_fng.vetoes
 
 
-@pytest.mark.parametrize("timestamp", [None, "nonsense", str(NOW + 86400)])
-def test_missing_invalid_or_future_source_time_currently_still_used(timestamp):
-    result = score_with(sample(timestamp))
-    assert result.evidence["providers"]["fear_greed"]["status"] == "live"
-    assert "extreme-fear" in result.vetoes
-
-
-def test_proposal_reports_provider_time_separately_from_fetch_age():
-    result = score_with(sample(str(NOW - 86400)))
-    provider = result.evidence["providers"]["fear_greed"]
-    assert provider["source_timestamp"] == NOW - 86400
-    assert provider["source_age_s"] == 86400
-    assert provider["age_s"] == 0.0
-    assert "extreme-fear" in result.vetoes  # no policy change
-
-
-@pytest.mark.parametrize("timestamp, expected", [(None, "missing"), ("nonsense", "invalid"), (str(NOW + 86400), "future")])
-def test_proposal_discloses_unusable_source_time_without_removing_veto(timestamp, expected):
+@pytest.mark.parametrize(
+    "timestamp, expected",
+    [(None, "missing"), ("nonsense", "invalid"), (str(NOW + 86400), "future")],
+)
+def test_missing_invalid_or_future_source_time_is_diagnostic_only(timestamp, expected):
     result = score_with(sample(timestamp))
     provider = result.evidence["providers"]["fear_greed"]
+    assert provider["status"] == "live"
     assert provider["source_time_status"] == expected
     assert provider["source_age_s"] is None
-    assert "extreme-fear" in result.vetoes
-
-
-def test_cached_fa_currently_freezes_fng_fetch_age(monkeypatch):
-    first = score_with(sample(str(NOW - 86400)))
-    monkeypatch.setattr(fa_engine.time, "time", lambda: NOW + 30)
-    cached = score_with(sample(str(NOW - 86400)))
-    assert cached.cached is True
-    assert first.evidence["providers"]["fear_greed"]["age_s"] == 0
-    assert cached.evidence["providers"]["fear_greed"]["age_s"] == 0
-    assert cached.evidence["cache"]["age_s"] == 30
-
-
-def test_proposal_source_age_advances_while_fa_result_is_cached(monkeypatch):
-    score_with(sample(str(NOW - 86400)))
-    monkeypatch.setattr(fa_engine.time, "time", lambda: NOW + 30)
-    cached = score_with(sample(str(NOW - 86400)))
-    assert cached.evidence["providers"]["fear_greed"]["source_age_s"] == 86430
-    assert "extreme-fear" in cached.vetoes
-
-
-def test_shared_fng_cache_source_age_advances_across_distinct_symbols(monkeypatch):
-    first = score_with(sample(str(NOW - 1000)))
-    monkeypatch.setattr(fa_engine.time, "time", lambda: NOW + 30)
-    fa_engine.FA_CACHE.clear()  # simulate next uncached symbol using shared F&G
-    second = score_with(sample(str(NOW - 1000)))
-    assert first.evidence["providers"]["fear_greed"]["source_age_s"] == 1000
-    assert second.evidence["providers"]["fear_greed"]["source_age_s"] == 1030
-    assert "extreme-fear" in second.vetoes
+    assert "extreme-fear" not in result.vetoes
+    assert "sentiment" not in result.evidence["score_basis"]["available_components"]
 
 
 @pytest.mark.parametrize("timestamp", [True, 1.5, {}, [], "NaN", "0", "-1", "9" * 100])
-def test_invalid_timestamps_never_change_score_or_veto(timestamp):
-    result = score_with(sample(timestamp))
-    assert result.evidence["providers"]["fear_greed"]["source_time_status"] == "invalid"
-    assert result.evidence["providers"]["fear_greed"]["source_age_s"] is None
-    assert "extreme-fear" in result.vetoes
-    assert "sentiment" in result.evidence["score_basis"]["available_components"]
+def test_invalid_source_timestamp_never_changes_score_or_veto(timestamp, monkeypatch):
+    snapshots = []
+    for row in (None, sample(timestamp)):
+        reset_caches(monkeypatch)
+        result = score_with(row)
+        snapshots.append((result.score, result.vetoes, result.evidence["score_basis"]))
+    assert snapshots[1] == snapshots[0]
+    assert "extreme-fear" not in snapshots[1][1]
+    if timestamp is not None:
+        result = score_with(sample(timestamp))
+        provider = result.evidence["providers"]["fear_greed"]
+        assert provider["source_time_status"] == "invalid"
+        assert provider["source_age_s"] is None
 
 
-def test_cached_evidence_does_not_mutate_original(monkeypatch):
-    first = score_with(sample(str(NOW - 1000)))
+def test_source_age_advances_while_fa_result_is_cached(monkeypatch):
+    first = score_with(sample(str(NOW - 86400)))
     monkeypatch.setattr(fa_engine.time, "time", lambda: NOW + 30)
-    second = score_with(sample(str(NOW - 1000)))
-    assert second.evidence["providers"]["fear_greed"]["source_age_s"] == 1030
-    assert first.evidence["providers"]["fear_greed"]["source_age_s"] == 1000
-    assert first.score == second.score
-    assert first.vetoes == second.vetoes
+    cached = score_with(sample(str(NOW - 86400)))
+    first_provider = first.evidence["providers"]["fear_greed"]
+    cached_provider = cached.evidence["providers"]["fear_greed"]
+    assert cached.cached is True
+    assert first_provider["source_age_s"] == 86400
+    assert cached_provider["source_age_s"] == 86430
+    assert cached_provider["age_s"] == 30
+    assert first_provider["source_age_s"] == 86400  # cached evidence was not mutated
+    assert first.score == cached.score
+    assert first.vetoes == cached.vetoes
+    assert "extreme-fear" not in cached.vetoes
 
 
-@pytest.mark.parametrize("value", [0, 8, 15, 16, 50, 85, 100])
-def test_timestamp_metadata_never_changes_scoring_or_veto(monkeypatch, value):
+def test_timestamp_metadata_never_changes_score_inputs(monkeypatch):
     snapshots = []
     for timestamp in (str(NOW - 10), "946684800", None, "nonsense", str(NOW + 86400)):
-        monkeypatch.setattr(fa_engine, "FA_CACHE", {})
-        monkeypatch.setattr(fa_engine, "VETO_CACHE", {})
-        monkeypatch.setattr(fa_engine, "_FNG_CACHE", {"ts": 0.0, "data": None, "degraded": False})
+        reset_caches(monkeypatch)
         row = sample(timestamp)
-        row["value"] = str(value)
         result = score_with(row)
-        snapshots.append((result.score, result.sentiment, result.vetoes, result.evidence["score_basis"]))
-    assert all(row == snapshots[0] for row in snapshots)
+        snapshots.append((result.score, result.vetoes, result.evidence["score_basis"]))
+    assert all(snapshot == snapshots[0] for snapshot in snapshots)
+    assert "extreme-fear" not in snapshots[0][1]
+    assert "sentiment" not in snapshots[0][2]["available_components"]
 
 
 def test_future_source_becomes_valid_when_local_clock_passes_it(monkeypatch):
@@ -170,3 +168,4 @@ def test_future_source_becomes_valid_when_local_clock_passes_it(monkeypatch):
     assert cached.evidence["providers"]["fear_greed"]["source_time_status"] == "valid"
     assert cached.evidence["providers"]["fear_greed"]["source_age_s"] == 20
     assert first.vetoes == cached.vetoes
+    assert "extreme-fear" not in cached.vetoes
