@@ -532,8 +532,10 @@ async def lifespan(_app: FastAPI):
     paper_trading.hot_mid_hook = lambda sym: _hot_mid(sym)
 
     options_task = _supervise("options", _options_loop())
+    fng_task = _supervise("fear-greed", FA_ENGINE.fng_refresh_loop())
     tasks = [
         _supervise("coin-metadata", coin_metadata.CACHE.run()),
+        fng_task,
         _supervise("universe", load_universe()),
         _supervise("rescan", rescan("15m")),
         # ADR-0024: off unless NBX_SCAN_LOOP_S says otherwise, and it never
@@ -564,8 +566,9 @@ async def lifespan(_app: FastAPI):
     finally:
         for t in tasks:
             t.cancel()
-        # Finish both metadata workers before closing their HTTP clients.
-        await asyncio.gather(tasks[0], options_task, return_exceptions=True)
+        # Finish metadata, options, and F&G workers before their clients close.
+        await asyncio.gather(tasks[0], fng_task, options_task, return_exceptions=True)
+        await FA_ENGINE.close()
         await STREAM_EXECUTOR.close()
         await client.aclose()
 

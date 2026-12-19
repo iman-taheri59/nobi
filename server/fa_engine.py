@@ -18,6 +18,7 @@ Default v1 weights: 0.25/0.25/0.20/0.20/0.10 (ADR-0006 §7).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -73,11 +74,9 @@ VETO_CACHE: dict[str, tuple[float, list[str]]] = {}
 # single global value, so fetching them once per symbol is wasteful (and got
 # us rate-limited by CoinGecko in testing).
 _LLAMA_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "degraded": False}
-#: Fear & Greed at or below this value raises the `extreme-fear` severe veto.
-#: Default 15 reproduces the historical (fail-closed) behaviour; the operator
-#: may move it with `NBX_FNG_SEVERE_MAX` (0..100). This does not soften the
-#: veto — a severe veto still caps at `VETO_CAP_SEVERE` and forces EXIT — it
-#: only chooses where the market is considered broken enough to act as one.
+#: Historical F&G threshold retained for diagnostics/compatibility only.
+#: The filter is suspended: this value does not trigger a veto or affect scoring
+#: until an explicit redesign and re-enable.
 def parse_fng_severe_max(raw: str | None) -> int:
     if raw is None or not raw.strip():
         return 15
@@ -97,7 +96,7 @@ def _fng_severe_max_from_env() -> int:
     try:
         return parse_fng_severe_max(os.getenv("NBX_FNG_SEVERE_MAX"))
     except ValueError as exc:
-        log.warning("%s — keeping the default extreme-fear severe threshold 15", exc)
+        log.warning("%s — keeping historical F&G diagnostic threshold 15 (filter suspended)", exc)
         return 15
 
 
@@ -105,7 +104,7 @@ FNG_SEVERE_MAX = _fng_severe_max_from_env()
 
 
 def _fng_source_time(raw: Any, now: float) -> dict[str, Any]:
-    """Diagnostics only: source Unix seconds, never a trading freshness rule."""
+    """Report the provider's source time as diagnostics, never as a policy."""
     if raw is None:
         return {"source_timestamp": None, "source_time_status": "missing", "source_age_s": None}
     if isinstance(raw, bool) or not isinstance(raw, (str, int)):
@@ -118,12 +117,39 @@ def _fng_source_time(raw: Any, now: float) -> dict[str, Any]:
         return {"source_timestamp": None, "source_time_status": "invalid", "source_age_s": None}
     if timestamp > now:
         return {"source_timestamp": timestamp, "source_time_status": "future", "source_age_s": None}
-    return {"source_timestamp": timestamp, "source_time_status": "valid", "source_age_s": round(now - timestamp, 1)}
+    return {
+        "source_timestamp": timestamp,
+        "source_time_status": "valid",
+        "source_age_s": round(now - timestamp, 1),
+    }
 
-_FNG_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "degraded": False}
+
+_FNG_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "data": None,
+    "degraded": False,
+    "retry_after": 0.0,
+    "refreshing": False,
+}
 SHARED_TTL_S = 60
 SHARED_STALE_TTL_S = 60 * 10  # stale data may degrade, never become timeless
+FNG_FAILURE_BACKOFF_S = 180.0
 FA_CACHE: dict[str, tuple[float, FAResult]] = {}
+
+
+def _fng_cached_data() -> dict | None:
+    """Return usable cached F&G evidence without performing network I/O."""
+    data = _FNG_CACHE.get("data")
+    if data is None:
+        return None
+    age = max(0.0, time.time() - float(_FNG_CACHE.get("ts") or 0.0))
+    if age >= SHARED_STALE_TTL_S:
+        return None
+    if age >= SHARED_TTL_S:
+        _FNG_CACHE["degraded"] = True
+    return data
+
+
 CACHE_TTL_S = 60 * 10  # 10 minutes per symbol for FA lookup
 
 FALLBACK_FA_PROFILES: dict[str, dict[str, Any]] = {
@@ -237,15 +263,69 @@ class FAEngine:
         return _LLAMA_CACHE["data"]
 
     async def _listen_prices(self) -> dict | None:
-        """Fear & Greed, with no fabricated neutral reading on an outage."""
-        if _FNG_CACHE["data"] is not None and (time.time() - _FNG_CACHE["ts"]) < SHARED_TTL_S:
-            return _FNG_CACHE["data"]
-        if self._is_circuit_open("fear_greed"):
-            if (_FNG_CACHE["data"] is not None
-                    and time.time() - _FNG_CACHE["ts"] < SHARED_STALE_TTL_S):
-                _FNG_CACHE["degraded"] = True
-                return _FNG_CACHE["data"]
-            return None
+        """Read F&G evidence from cache only; scoring never waits on this provider."""
+        return _fng_cached_data()
+
+    @staticmethod
+    def _record_fng_evidence(
+        evidence: dict[str, Any],
+        fg: dict | None,
+        error: Exception | None = None,
+    ) -> None:
+        """Attach diagnostics only; F&G is deliberately absent from score inputs."""
+        evidence["fear_greed_decision_use"] = "informational-only"
+        providers = evidence.setdefault("providers", {})
+        if error is not None:
+            evidence["fear_greed"] = None
+            providers["fear_greed"] = {
+                "status": "unavailable",
+                "error": str(error)[:180],
+            }
+            return
+        if not fg:
+            evidence["fear_greed"] = None
+            providers["fear_greed"] = {
+                "status": "refreshing" if _FNG_CACHE.get("refreshing") else "unavailable",
+                "severe_max": FNG_SEVERE_MAX,
+            }
+            return
+
+        fgi = int(fg["fg_value"])
+        now = time.time()
+        age = max(0.0, now - float(_FNG_CACHE.get("ts") or 0.0))
+        source_time = fg.get("source_time", _fng_source_time(None, now))
+        if isinstance(source_time, dict):
+            timestamp = source_time.get("source_timestamp")
+            if timestamp is not None:
+                source_time = _fng_source_time(timestamp, now)
+        else:
+            source_time = _fng_source_time(None, now)
+        evidence["fear_greed"] = fgi
+        providers["fear_greed"] = {
+            "status": (
+                "stale-cache"
+                if _FNG_CACHE.get("degraded") or age >= SHARED_TTL_S
+                else "live"
+            ),
+            "age_s": round(age, 1),
+            "severe_max": FNG_SEVERE_MAX,
+            **source_time,
+        }
+
+    async def _refresh_fng_once(self) -> None:
+        """Refresh informational F&G in the background without touching FA circuits."""
+        if _FNG_CACHE.get("refreshing"):
+            return
+        cached = _FNG_CACHE.get("data")
+        age = max(0.0, time.time() - float(_FNG_CACHE.get("ts") or 0.0))
+        if cached is not None and age < SHARED_TTL_S:
+            return
+        if time.monotonic() < float(_FNG_CACHE.get("retry_after") or 0.0):
+            return
+
+        # Set before the first await so concurrent refresh calls on this loop
+        # observe the in-flight request and cannot duplicate it.
+        _FNG_CACHE["refreshing"] = True
         try:
             c = await self._ensure()
             r = await c.get("https://api.alternative.me/fng/", params={"limit": 1})
@@ -254,17 +334,32 @@ class FAEngine:
             value = int(dat["value"])
             if not 0 <= value <= 100:
                 raise ValueError("Fear & Greed value outside 0..100")
-            _FNG_CACHE["data"] = {"fg_value": value, "source_time": _fng_source_time(dat.get("timestamp"), time.time())}
-            _FNG_CACHE["ts"] = time.time()
+            fetched_at = time.time()
+            _FNG_CACHE["data"] = {
+                "fg_value": value,
+                "source_time": _fng_source_time(dat.get("timestamp"), fetched_at),
+            }
+            _FNG_CACHE["ts"] = fetched_at
             _FNG_CACHE["degraded"] = False
-            return _FNG_CACHE["data"]
+            _FNG_CACHE["retry_after"] = 0.0
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            self._trip_circuit("fear_greed")
-            if (_FNG_CACHE["data"] is not None
-                    and time.time() - _FNG_CACHE["ts"] < SHARED_STALE_TTL_S):
+            # Keep cooldown state F&G-local; this refresh must not trip any
+            # CoinGecko, DefiLlama, or shared analysis circuit.
+            _FNG_CACHE["retry_after"] = time.monotonic() + FNG_FAILURE_BACKOFF_S
+            data = _FNG_CACHE.get("data")
+            cached_at = float(_FNG_CACHE.get("ts") or 0.0)
+            if data is not None and time.time() - cached_at < SHARED_STALE_TTL_S:
                 _FNG_CACHE["degraded"] = True
-                return _FNG_CACHE["data"]
-            return None
+        finally:
+            _FNG_CACHE["refreshing"] = False
+
+    async def fng_refresh_loop(self) -> None:
+        """Refresh F&G outside the scoring path; one supervised loop per process."""
+        while True:
+            await self._refresh_fng_once()
+            await asyncio.sleep(SHARED_TTL_S)
 
     # ---------- scorers ----------
     async def score(self, symbol: str, usdt_premium_dev: float | None = 0, nobil_depth_score: int = 50) -> FAResult:
@@ -275,24 +370,19 @@ class FAEngine:
         prem_bucket = "missing" if usdt_premium_dev is None else (
             1 if usdt_premium_dev > 0.04 else (-1 if usdt_premium_dev < -0.04 else 0)
         )
-        # The extreme-fear veto fires on a threshold crossing, so the cache key
-        # has to carry it — a cached "clean" score must not survive a tightening
-        # of NBX_FNG_SEVERE_MAX either.
+        # Retain the historical threshold in the cache key for evidence
+        # provenance; it does not affect verdicts while the F&G filter is suspended.
         cache_key = f"{symbol.upper()}|p{prem_bucket}|d{int(nobil_depth_score)}|f{FNG_SEVERE_MAX}"
         if cache_key in FA_CACHE and (time.time() - FA_CACHE[cache_key][0]) < CACHE_TTL_S:
             cached_at, cached_res = FA_CACHE[cache_key]
             evidence = dict(cached_res.evidence)
-            # Keep cached evidence immutable while refreshing source age. The
-            # historic provider age_s remains the fetch-time snapshot for API compatibility.
-            providers = evidence.get("providers")
-            if isinstance(providers, dict) and isinstance(providers.get("fear_greed"), dict):
-                providers = dict(providers)
-                fng_provider = dict(providers["fear_greed"])
-                timestamp = fng_provider.get("source_timestamp")
-                if timestamp is not None:
-                    fng_provider.update(_fng_source_time(timestamp, time.time()))
-                providers["fear_greed"] = fng_provider
-                evidence["providers"] = providers
+            evidence["providers"] = dict(evidence.get("providers") or {})
+            try:
+                # A cached FA score may predate the background refresh. Refresh
+                # its F&G diagnostic snapshot without changing score or vetoes.
+                self._record_fng_evidence(evidence, _fng_cached_data())
+            except Exception as e:
+                self._record_fng_evidence(evidence, None, e)
             evidence["cache"] = {
                 "cached": True,
                 "age_s": round(max(0.0, time.time() - cached_at), 1),
@@ -443,32 +533,12 @@ class FAEngine:
                 if not self._is_circuit_open("defillama"):
                     self._trip_circuit("defillama")
 
+        # F&G is informational only: it cannot add a veto or score component.
         try:
             fg = await self._listen_prices()
-            if not fg:
-                ev["fear_greed"] = None
-                ev["providers"]["fear_greed"] = {"status": "unavailable", "severe_max": FNG_SEVERE_MAX}
-            else:
-                fgi = int(fg["fg_value"])
-                sen = 40 + (fgi / 100) * 40
-                if fgi <= FNG_SEVERE_MAX:
-                    vetoes.append("extreme-fear")
-                elif fgi >= 85:
-                    sen -= 10
-                available.add("sentiment")
-                ev["fear_greed"] = fgi
-                source_time = fg.get("source_time", _fng_source_time(None, time.time()))
-                if source_time.get("source_timestamp") is not None:
-                    source_time = _fng_source_time(source_time["source_timestamp"], time.time())
-                ev["providers"]["fear_greed"] = {
-                    "status": "stale-cache" if _FNG_CACHE.get("degraded") else "live",
-                    "age_s": round(max(0.0, time.time() - float(_FNG_CACHE["ts"] or 0)), 1),
-                    "severe_max": FNG_SEVERE_MAX,
-                    **source_time,
-                }
+            self._record_fng_evidence(ev, fg)
         except Exception as e:
-            ev["fear_greed"] = None
-            ev["providers"]["fear_greed"] = {"status": "unavailable", "error": str(e)[:180]}
+            self._record_fng_evidence(ev, None, e)
 
         # macro fit vs premium & IRT context; missing is not the same as 0 %.
         if usdt_premium_dev is None:

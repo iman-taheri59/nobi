@@ -61,19 +61,33 @@ def test_unrelated_provider_failure_does_not_disable_fng(failed_provider):
 
     eng._cg_overview = bad_cg if failed_provider == "coingecko" else good_cg
     eng._llama_protocols = bad_llama
-    result = run(eng.score("ETHUSDT", usdt_premium_dev=None))
+
+    async def exercise():
+        first = await eng.score("ETHUSDT", usdt_premium_dev=None)
+        await eng._refresh_fng_once()
+        refreshed = await eng.score("ETHUSDT", usdt_premium_dev=None)
+        return first, refreshed
+
+    first, refreshed = run(exercise())
     assert len(client.urls) == 1
-    assert result.evidence["fear_greed"] == 8
-    assert "extreme-fear" in result.vetoes
+    assert first.evidence["fear_greed"] is None
+    assert refreshed.evidence["fear_greed"] == 8
+    assert refreshed.cached is True
+    assert "extreme-fear" not in refreshed.vetoes
+    assert "sentiment" not in refreshed.evidence["score_basis"]["available_components"]
+    assert first.score == refreshed.score
+    assert first.vetoes == refreshed.vetoes
 
 
 def test_fng_failure_does_not_stop_coingecko_for_next_symbol():
     eng = fa_engine.FAEngine()
     calls = []
+    fng_calls = []
 
     class OfflineFailure:
         async def get(self, url, **kwargs):
             assert url == "https://api.alternative.me/fng/"
+            fng_calls.append(url)
             raise RuntimeError("simulated FNG outage")
 
     async def good_cg(name):
@@ -86,19 +100,29 @@ def test_fng_failure_does_not_stop_coingecko_for_next_symbol():
     eng._client = OfflineFailure()
     eng._cg_overview = good_cg
     eng._llama_protocols = llama
-    first = run(eng.score("ETHUSDT", usdt_premium_dev=None))
-    second = run(eng.score("SOLUSDT", usdt_premium_dev=None))
+
+    async def exercise():
+        await eng._refresh_fng_once()
+        first = await eng.score("ETHUSDT", usdt_premium_dev=None)
+        second = await eng.score("SOLUSDT", usdt_premium_dev=None)
+        return first, second
+
+    first, second = run(exercise())
     assert first.evidence["fear_greed"] is None
-    assert "extreme-fear" not in first.vetoes  # existing unknown policy, not a new veto
+    assert "extreme-fear" not in first.vetoes
     assert len(calls) == 2
+    assert len(fng_calls) == 1
+    assert not eng._is_circuit_open("coingecko")
     assert second.evidence["providers"]["coingecko"]["status"] == "live"
 
 
-def test_fng_open_circuit_uses_recent_stale_cache_and_says_so(monkeypatch):
+def test_fng_cache_reader_returns_bounded_stale_data_without_network(monkeypatch):
     eng = fa_engine.FAEngine()
-    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {"ts": 900.0, "data": {"fg_value": 8}, "degraded": False})
+    monkeypatch.setattr(fa_engine, "_FNG_CACHE", {
+        "ts": 900.0, "data": {"fg_value": 8}, "degraded": False,
+        "retry_after": 0.0, "refreshing": False,
+    })
     monkeypatch.setattr(fa_engine.time, "time", lambda: 1000.0)
-    eng._trip_circuit("fear_greed")
     value = run(eng._listen_prices())
     assert value == {"fg_value": 8}
     assert fa_engine._FNG_CACHE["degraded"] is True

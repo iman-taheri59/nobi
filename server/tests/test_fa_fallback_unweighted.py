@@ -19,7 +19,7 @@ async def _noop():
     return 0
 
 
-def _scan_with(monkeypatch, profile: str, vetoes=None) -> dict:
+def _scan_with(monkeypatch, profile: str, vetoes=None, *, fa_result=None) -> dict:
     monkeypatch.setitem(main._cached, "universe", [
         {"symbol": "BTCIRT", "last": 1.0, "vol24": 1e9, "vol24_usd": 10_000.0, "change24": 0.0, "closed": False},
         {"symbol": "USDTIRT", "last": 100_000.0, "vol24": 1e9, "vol24_usd": 10_000.0, "change24": 0.0, "closed": False},
@@ -37,6 +37,8 @@ def _scan_with(monkeypatch, profile: str, vetoes=None) -> dict:
         return rows, "live"
 
     async def fake_fa(symbol, **kw):
+        if fa_result is not None:
+            return fa_result
         return FAResult(score=90.0, market=90, tokenomics=90, onchain=90, sentiment=90, macro=90,
                         vetoes=list(vetoes or []), evidence={"profile": profile}, fresh=(profile == "live"))
 
