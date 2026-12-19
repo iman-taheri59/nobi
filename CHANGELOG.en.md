@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+## 3.1.0
+
+- **Fear & Greed is informational only:** fresh readings no longer affect FA scoring or generate a new `extreme-fear` veto. The value and source time remain diagnostic evidence, and `NBX_FNG_SEVERE_MAX` is retained only for compatibility/diagnostics; explicit or historical `extreme-fear` handling and independent vetoes such as `thin-tvl` and `premium-stretched` remain.
+- **Non-blocking refresh:** scoring reads only the local cache; a background worker refreshes F&G with single-flight requests and a provider-local cooldown, so a slow or failing F&G source does not delay scoring or trip other providers' circuits.
+- **Trading-risk behavior changes:** new signals may differ. This change alone does not establish profitability, backtest/holdout results, or permission for live execution.
+- **Deployment prerequisite:** before Deploy, an administrator must separately install and validate the exact `v3.1.0` pins from `deploy/nobi-deploy.sudoers` on the host with `visudo -cf`; the workflow does not install this file.
+
 ## 3.0.0
 
 - **Paper-only auto-approval of the desk approval queue — OFF by default (ADR-0060):** the queue card on the Manual Trading Desk gains a switch, «Queue auto-approval (paper only)». While armed, a server-side loop replays the desk's own selection (LONG, top 5 by composite, per-symbol execution mode `semi`) and routes each candidate through the exact function the Approve button calls (`/api/paper/order`, `source=QUEUE`): queue provenance/staleness, the drift guard at placement time, the ten broker gates and the per-candle idempotency key (`nobi-q-…`) all apply unchanged. An ambiguous submission is never auto-retried; every decision is journalled with actor `auto-approve`. There is no live path (the repo holds no Nobitex key and has no `POST /market/orders`); user-configurable condition filters are phase 2 and will be shadow-measured first. `GET/POST /api/auto/approve`, journal KV `auto_approve`, `NBX_AUTO_APPROVE_*` knobs. 14 new tests.
