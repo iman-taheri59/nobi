@@ -15,10 +15,11 @@ the box and parsed with `case`), and the root call is exactly
 
     sudo -n /opt/nobi/scripts/update_arvan.sh <the two shapes the sudoers rule allows>
 
-`deploy/nobi-deploy.sudoers` lists the 16 argv shapes the workflow can produce —
-a `--check` (dry run) or `--yes --backup --verify` (update) plus any subsequence
+`deploy/nobi-deploy.sudoers` enumerates the finite argv shapes the workflow can produce —
+a `--check` (dry run) or `--yes --backup --verify` (update) plus any valid subsequence
 of `--keep-local-edits [--ref <exact-tag>] [--accept-unit-change]` in that fixed
-order. Ubuntu 26.04+ ships sudo-rs, whose parser refuses wildcards in command
+order. Each supported exact release tag has its own eight `--ref` rules.
+Ubuntu 26.04+ ships sudo-rs, whose parser refuses wildcards in command
 arguments ("wildcards are not allowed in command arguments", seen live on
 2026-11-24), so the `--ref` pins the exact tag production serves instead of the
 former `v*` glob (`test_sudoers_has_no_argument_globs` and
