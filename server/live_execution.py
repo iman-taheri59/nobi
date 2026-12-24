@@ -123,6 +123,12 @@ class ExecutionLedger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
+        # WAL: `reserve` writes (BEGIN IMMEDIATE) while reads reconcile — they
+        # must not serialize behind each other. synchronous=NORMAL matches
+        # journal.py; a power cut can lose the last commit, never the file,
+        # and every intent is re-readable from the exchange anyway.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def reserve(self, intent: OrderIntent, raw_body: bytes) -> tuple[dict[str, Any], bool]:

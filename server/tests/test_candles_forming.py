@@ -90,8 +90,39 @@ def test_forming_and_closed_answers_do_not_share_a_cache_entry(monkeypatch):
     namespaces = {r[0] for r in cache.reads}
     assert namespaces == {"15", "15-forming"}
     ttls = {r[0]: r[1] for r in cache.reads}
-    assert ttls["15"] is None and ttls["15-forming"] == nc.LIVE_CANDLE_TTL_S
+    # 2026-12-24: closed windows carry a window-scoped TTL (one bar + a
+    # correction buffer) instead of the cache-wide default; forming is unchanged.
+    assert ttls["15"] == nc.closed_candle_ttl_s(900)
+    assert ttls["15-forming"] == nc.LIVE_CANDLE_TTL_S
     assert nc.LIVE_CANDLE_TTL_S <= 120
+
+
+def test_closed_ttl_is_one_bar_plus_buffer_and_never_below_the_old_floor():
+    assert nc.closed_candle_ttl_s(60) == 1800       # 1m — behaviour unchanged
+    assert nc.closed_candle_ttl_s(900) == 1800      # 15m — behaviour unchanged
+    assert nc.closed_candle_ttl_s(3600) == 4200     # 1h — the 30-min refetch is gone
+    assert nc.closed_candle_ttl_s(14400) == 15000   # 4h
+    assert nc.closed_candle_ttl_s(86400) == 87000   # D
+    for tf_s in (60, 300, 900, 3600, 14400, 86400):
+        assert nc.closed_candle_ttl_s(tf_s) >= nc.CLOSED_CANDLE_TTL_FLOOR_S
+        assert nc.closed_candle_ttl_s(tf_s) >= tf_s + 600
+
+
+def test_closed_ttl_override_reuses_a_window_past_the_cache_wide_ttl(tmp_path, monkeypatch):
+    """A second caller inside the same window must not refetch identical bytes."""
+    import os as _os
+
+    import candle_cache as cc
+    monkeypatch.setattr(cc, "CACHE_ROOT", tmp_path)
+    cache = cc.CandleCache(ttl_s=1800)
+    rows = [{"t": 1, "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]
+    cache.store("X", "60", 0, 3600, rows)
+    # Age the stored window past the cache-wide 30 minutes (an hour-old file).
+    fp = cc._key("X", "60", 0, 3600)
+    _os.utime(fp, (time.time() - 3600, time.time() - 3600))
+    assert cache.load("X", "60", 0, 3600, ttl=1800) is None, "cache-wide TTL expires it"
+    assert cache.load("X", "60", 0, 3600, ttl=nc.closed_candle_ttl_s(3600)) == rows, \
+        "the window-scoped TTL must still serve the same closed bytes"
 
 
 def test_forming_ttl_is_honoured_by_the_real_cache(tmp_path, monkeypatch):

@@ -86,7 +86,7 @@ def test_health_reports_whether_the_process_is_filling_the_window(monkeypatch):
 # --------------------------------------------------------------------------- #
 # 2. One tick: it scans, it records, and a failure does not kill it
 # --------------------------------------------------------------------------- #
-def test_a_tick_scans_and_records_itself(monkeypatch):
+def test_a_tick_scans_and_records_itself(monkeypatch, caplog):
     seen: list[str] = []
 
     async def fake_rescan(tf: str, top: int = 40):
@@ -95,23 +95,31 @@ def test_a_tick_scans_and_records_itself(monkeypatch):
 
     monkeypatch.setattr(main, "rescan", fake_rescan)
     main._cached["scan_loop"] = {"enabled": True, "interval_s": 900, "runs": 0}
-    ok = run(main._scan_loop_tick("15m"))
+    with caplog.at_level("INFO", logger="nbx-app"):
+        ok = run(main._scan_loop_tick("15m"))
     assert ok is True and seen == ["15m"]
     state = main._cached["scan_loop"]
     assert state["runs"] == 1 and state["last_ok"] is True
     assert state["last_at"] is not None and state["enabled"] is True
+    assert isinstance(state["last_duration_s"], (int, float))
+    # one greppable baseline line per scan — the health endpoint only keeps
+    # the last duration, so the history lives in the log
+    assert any("scan: 15m ok in" in r.message for r in caplog.records), \
+        "every scan must log its duration for the baseline"
 
 
-def test_a_failing_tick_is_recorded_and_the_loop_survives(monkeypatch):
+def test_a_failing_tick_is_recorded_and_the_loop_survives(monkeypatch, caplog):
     async def boom(tf: str, top: int = 40):
         raise RuntimeError("exchange said no")
 
     monkeypatch.setattr(main, "rescan", boom)
     main._cached["scan_loop"] = {"enabled": True, "interval_s": 900, "runs": 0}
-    ok = run(main._scan_loop_tick("15m"))       # must not raise
+    with caplog.at_level("INFO", logger="nbx-app"):
+        ok = run(main._scan_loop_tick("15m"))       # must not raise
     assert ok is False
     assert main._cached["scan_loop"]["last_ok"] is False
     assert main._cached["scan_loop"]["enabled"] is True, "one bad scan disabled the loop"
+    assert any("scan: 15m FAILED in" in r.message for r in caplog.records)
 
 
 # --------------------------------------------------------------------------- #
