@@ -173,6 +173,16 @@ def test_a_per_symbol_off_overrides_an_armed_default(wired):
     assert [c["symbol"] for c in wired.calls] == ["ETHIRT"]
 
 
+def test_a_signal_below_the_composite_floor_is_never_a_candidate(wired):
+    """Admission floor (queue_policy.MIN_COMPOSITE): amber/red composites are
+    not candidates no other filter would catch."""
+    wired.store.set_default("paper", now=1000.0)
+    wired.main._cached["signals_by_tf"]["15m"]["ETHIRT"]["composite"] = 40.0
+    out = asyncio.run(wired.main.auto_approve_tick("15m"))
+    assert [c["symbol"] for c in wired.calls] == ["BTCIRT"]
+    assert out["considered"] == 1, out
+
+
 def test_a_stale_plan_refuses_before_the_order_path(wired):
     wired.store.set_default("paper", now=1000.0)
     wired.main._queue_context = lambda sym, tf, side="buy": {

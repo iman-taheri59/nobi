@@ -732,7 +732,31 @@ def risk_config_from_env() -> RiskConfig:
     except ValueError as exc:
         log.warning("%s — keeping the default stop multiplier %s", exc, DEFAULT_RISK_K)
         risk_k = DEFAULT_RISK_K
-    return RiskConfig(equity=EQUITY, rr_levels=levels, risk_k_multiplier=risk_k)
+    # Kill-switch thresholds. They used to be literals inside RiskEngine,
+    # unreachable from config; now each is one RiskConfig field read here.
+    # Defaults come from the dataclass so the documented numbers live once.
+    defaults = RiskConfig(equity=EQUITY)
+
+    def _threshold(name: str, default: float) -> float:
+        raw = os.getenv(name)
+        if raw is None or not str(raw).strip():
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            log.warning("%s must be a number, got %r — keeping %s", name, raw, default)
+            return default
+        if not math.isfinite(value) or value <= 0:
+            log.warning("%s must be finite and > 0, got %r — keeping %s", name, raw, default)
+            return default
+        return value
+
+    daily = _threshold("NBX_DAILY_LOSS_PCT", defaults.daily_loss_pct)
+    weekly = _threshold("NBX_WEEKLY_LOSS_PCT", defaults.weekly_loss_pct)
+    stops = round(_threshold("NBX_CONSECUTIVE_SL", float(defaults.consecutive_sl)))
+    return RiskConfig(equity=EQUITY, rr_levels=levels, risk_k_multiplier=risk_k,
+                      daily_loss_pct=daily, weekly_loss_pct=weekly,
+                      consecutive_sl=stops)
 
 
 risk = RiskEngine(risk_config_from_env())
@@ -3739,7 +3763,16 @@ async def risk_whatif(payload: dict, request: Request):
     sym = (body.get("symbol") or "").upper()
     if not sym:
         return {"ok": False, "error": "symbol required"}
-    side = "buy" if str(body.get("side") or "buy").lower() in ("buy", "long") else "sell"
+    # Strict side parse: anything that is not buy/long/sell/short used to be
+    # silently projected as a *sell* — a wrong answer delivered with confidence.
+    raw_side = str(body.get("side") or "buy").lower()
+    if raw_side in ("buy", "long"):
+        side = "buy"
+    elif raw_side in ("sell", "short"):
+        side = "sell"
+    else:
+        return {"ok": False, "symbol": sym,
+                "error": f"invalid side {raw_side!r}: expected 'buy' or 'sell'"}
     tf = _tf_or(body.get("tf"), "15m")
 
     snap = _signal_lookup(sym, tf)
@@ -4423,6 +4456,12 @@ async def _paper_order_impl(body: dict) -> dict:
                     extra={k: queue_context.get(k) for k in ("scan_age_s", "max_scan_age_s") if k in queue_context})
             return queue_context
     side = (body.get("side") or "buy").lower()
+    if side not in ("buy", "sell"):
+        # Fail closed before any sizing: an unknown side used to fall through
+        # to `_execution_price`, which treats anything that is not "buy" as a
+        # sell and walks the wrong side of the book before the plan check
+        # finally rejects it with an unrelated `execution-plan-invalid`.
+        return {"error": f"invalid side {side!r}: expected 'buy' or 'sell'"}
     symbol = (body.get("symbol") or "").upper()
     qty = float(body.get("qty") or 0)
     size = (body.get("size_quote") and float(body["size_quote"])) or None
@@ -5014,6 +5053,20 @@ def _auto_signal_refusal(symbol: str, tf: str, now: float) -> str | None:
     return None
 
 
+def _composite_admissible(snap: Any) -> bool:
+    """Queue/auto admission floor (`queue_policy.MIN_COMPOSITE`) on every path.
+
+    The dashboard colors <60 as not-a-candidate and the auto picker already
+    preferred >=60, but the server would still approve any finite LONG.
+    Fail-closed: a missing or unparsable composite is not admissible.
+    """
+    try:
+        score = float((snap or {}).get("composite"))
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(score) and score >= queue_policy.MIN_COMPOSITE
+
+
 async def auto_tick(tf: str = "15m") -> dict:
     """One pass of `auto`: size, gate and place one paper order per symbol.
 
@@ -5064,6 +5117,13 @@ async def auto_tick(tf: str = "15m") -> dict:
             continue
         if (snap.get("direction") or "").upper() != "LONG":
             out["skipped"] += 1
+            continue
+        if not _composite_admissible(snap):
+            # Below the admission floor: never a candidate. Not audited every
+            # tick (a static property would fill the log), but visible in the
+            # response and in the journal's `score-low` reason.
+            out["skipped"] += 1
+            out["rejected"].append({"symbol": sym, "reason": "score-low"})
             continue
         if any(
             p.symbol == sym and getattr(p, "state", "OPEN") != "CLOSED"
@@ -5205,6 +5265,7 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
         r for r in ranked
         if AUTO_APPROVE.mode_for(str(r.get("symbol") or "")) == "paper"
         and EXEC_MODE.mode_for(str(r.get("symbol") or "")) == "semi"
+        and _composite_admissible(r)
     ][:5]
 
     for snap in candidates:

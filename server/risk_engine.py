@@ -105,6 +105,13 @@ class RiskConfig:
     #: `_tp`, which made the "low-rr" warning unreachable — a check that could
     #: never fire is a comment pretending to be a gate.
     rr_levels: tuple[float, ...] = DEFAULT_RR_LEVELS
+    #: Kill-switch thresholds. These used to be literals in two places inside
+    #: `RiskEngine` (`triggers` and the direct `evaluate` latch), so an
+    #: operator who tuned one of them in config would have been silently
+    #: ignored. Positive numbers; `triggers` negates them when comparing.
+    daily_loss_pct: float = 3.0     # % equity daily loss that latches halt
+    weekly_loss_pct: float = 6.0    # % equity weekly loss that latches halt
+    consecutive_sl: int = 3         # consecutive full-stop closes that latch
 
 
 @dataclass
@@ -322,7 +329,7 @@ class RiskEngine:
                 size_quote *= rp / self.cfg.risk_pct
         # A warning alone lets the next order through. Keep direct RiskEngine
         # callers fail-closed even when they do not use PaperBroker's refresh.
-        if self.daily_pnl <= -3.0:
+        if self.daily_pnl <= -self.cfg.daily_loss_pct:
             self.halted = True
             self.trigger_reasons = sorted(set(self.trigger_reasons) | {"daily-loss-halt"})
             return RiskPlan(symbol, "blocked", entry, entry, entry, entry, 0.0, 0.0, 0.0,
@@ -398,11 +405,11 @@ class RiskEngine:
         self.weekly_pnl = float(weekly)
         self.consecutive_sl = int(consecutive_sl)
         reasons = []
-        if portfolio_pnl_today <= -3:
+        if portfolio_pnl_today <= -self.cfg.daily_loss_pct:
             reasons.append("daily-loss-halt")
-        if weekly <= -6:
+        if weekly <= -self.cfg.weekly_loss_pct:
             reasons.append("weekly-loss-halt")
-        if consecutive_sl >= 3:
+        if consecutive_sl >= self.cfg.consecutive_sl:
             reasons.append("consecutive-stop-halt")
         if reasons:
             self.halted = True

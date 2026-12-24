@@ -86,7 +86,9 @@ def decision_basis() -> dict[str, Any]:
 BASIS_CAVEAT = (
     "This report measures the technical component only. The live decision also "
     "weights liquidity and fundamentals and can be capped by vetoes, so a PASS "
-    "here certifies the TA rules, not the full live composite."
+    "here certifies the TA rules, not the full live composite. Portfolio-level "
+    "live limits (max concurrent positions across symbols, account heat) are "
+    "not modeled: the single-symbol runner holds at most one position per market."
 )
 MIN_WARMUP = 60
 
@@ -208,7 +210,10 @@ class EventBacktester:
         self.equity_curve: list[list[float]] = []
         self.positions: list[BTTrade] = []
         self.closed: list[BTTrade] = []
-        self.max_open = int(cfg.get("max_concurrent", 5))
+        # NOTE: `max_concurrent` is intentionally NOT read here. It is a
+        # portfolio limit across symbols; this runner sees one market and
+        # holds at most one position in it. The value still travels into
+        # effective_config for provenance (test_review_phase7 pins that).
         self.risk_pct = float(cfg.get("risk_pct", 0.75))
         self.stop_k = float(cfg.get("atr_stop_k", 2.0))
         self.tp1_r = float(cfg.get("tp1_r", DEFAULT_RR_LEVELS[0]))
@@ -347,7 +352,11 @@ class EventBacktester:
                     if hit_tp1:
                         self._close_part(tr, row_ts, tr.tp1, 0.5, "tp1")
                         tr.tp1_done = True
-                        tr.stop = tr.entry  # break-even after TP1
+                        # Breakeven + entry fee — the same number the live
+                        # paper broker ratchets to (entry * 1.002). A plain
+                        # `tr.entry` here made the backtest and the live
+                        # account disagree about where the remainder stops.
+                        tr.stop = tr.entry * (1 + self.fee_pct)
                         post_tp1_stop = lo <= tr.stop
                         if post_tp1_stop:
                             # TP1 and the new stop both lie inside this bar.
@@ -378,7 +387,11 @@ class EventBacktester:
             sig = signals[i] if signals and i < len(signals) else None
             if (sig and sig.get("direction") == "LONG" and sig.get("score", 0) >= self.min_score
                     and not self.trigger_halted
-                    and not self.positions and len(self.positions) < self.max_open):
+                    # One position per market — the live rule. Portfolio-level
+                    # concurrency (max_concurrent across symbols) cannot be
+                    # modeled by a single-symbol runner and is documented in
+                    # BASIS_CAVEAT instead of being half-simulated here.
+                    and not self.positions):
                     entry = cl
                     atr_v = float(sig["risk"]["atr"])
                     stop = entry - self.stop_k * atr_v

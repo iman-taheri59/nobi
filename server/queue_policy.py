@@ -1,8 +1,9 @@
 """Bounded closed-candle approvals. All timestamps are server epoch seconds.
 
-A source candle opens at t, closes at t+step, and can be approved only until
+ A source candle opens at t, closes at t+step, and can be approved only until
  t+2*step. Reissuing a preview never moves that deadline. Missing clocks,
-unfinished candles, non-LONG signals and stale data fail closed.
+unfinished candles, non-LONG signals, composites below MIN_COMPOSITE and
+stale data fail closed.
 """
 
 from __future__ import annotations
@@ -10,10 +11,38 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from typing import Any
 
 TF_SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "D": 86400}
+
+
+def _min_composite() -> float:
+    """The queue/auto admission floor, env-overridable, fail-closed to 60.
+
+    60 is the dashboard's emerald threshold and the auto picker's preference
+    (nbx-app.js): the server now enforces the line the UI already draws, so a
+    LONG the page colors amber or red is never an order candidate. An
+    unparsable value keeps the documented default — a silently different floor
+    would move every queue decision without saying so.
+    """
+    raw = os.getenv("NBX_MIN_COMPOSITE")
+    if raw is None or not str(raw).strip():
+        return 60.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 60.0
+    if not math.isfinite(value):
+        return 60.0
+    return max(0.0, min(100.0, value))
+
+
+#: Minimum composite for a LONG to be admittable anywhere: queue describe,
+#: auto_tick, auto_approve. Produced as the `score-low` reason in
+#: signal_cycles.complete so the ledger records why a row never became an order.
+MIN_COMPOSITE = _min_composite()
 
 
 def closed_rows(rows: list[dict], tf: str, *, now: float | None = None) -> list[dict]:
@@ -114,6 +143,7 @@ def describe(
     elif signal.get("direction") != "LONG":
         error = "queue-signal-not-LONG"
     if not error and signal:
+        score = None
         try:
             usable = all(
                 x is not None and math.isfinite(float(x)) and float(x) > 0
@@ -125,6 +155,11 @@ def describe(
             usable = False
         if not usable:
             error = "queue-signal-values-invalid"
+        elif float(score) < MIN_COMPOSITE:
+            # Admission floor: the UI already colors <60 as not-a-candidate;
+            # before this the queue would approve any finite LONG regardless
+            # of how weak its composite was.
+            error = "queue-signal-score-low"
     if error:
         return {"ok": False, "blocked": True, "error": error}
     assert step is not None and signal is not None

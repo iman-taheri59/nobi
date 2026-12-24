@@ -231,3 +231,48 @@ def test_invalid_cursor_and_wilson_edges(monkeypatch, tmp_path):
         assert str(exc) == "invalid cursor"
     else:
         raise AssertionError("invalid cursor accepted")
+
+
+def test_signal_quality_reasons_are_written_from_the_snapshot(monkeypatch, tmp_path):
+    """score-low / fa-veto / regime-block must be produced, not just declared.
+
+    The taxonomy in `_GROUPS` advertised these codes while nothing ever wrote
+    them: the market gate block cannot see the composite floor, the FA veto
+    cap or the regime gate, so `complete()` reads them off the snapshot.
+    """
+    _db(monkeypatch, tmp_path)
+    cycle = signal_cycles.start(timeframe="15m", origin="scan", universe_count=1)
+    result = signal_cycles.complete(
+        cycle,
+        snapshots={
+            "WEAKUSDT": {
+                "composite": 40,
+                "veto_cap": 67,
+                "regime_gate": {"mode": "shadow", "would_block": True, "applied": False},
+            },
+            "STRONGUSDT": {"composite": 80},
+        },
+        verdicts={
+            "WEAKUSDT": {"code": "ok", "codes": ["ok"]},
+            "STRONGUSDT": {"code": "ok", "codes": ["ok"]},
+        },
+        skipped=[],
+        source="test",
+    )
+    assert result == {"scored": 2, "emitted": 0, "errors": 0}
+    with journal.connect() as conn:
+        rows = conn.execute(
+            """SELECT c.symbol, r.reason_code, r.reason_group
+               FROM scan_candidates c
+               JOIN gate_verdict_reasons r ON r.candidate_id=c.id
+               WHERE c.scan_cycle_id=? ORDER BY c.symbol, r.ordinal""",
+            (cycle,),
+        ).fetchall()
+    reasons = [(row[0], row[1], row[2]) for row in rows]
+    assert ("WEAKUSDT", "score-low", "signal-quality") in reasons
+    assert ("WEAKUSDT", "fa-veto", "signal-quality") in reasons
+    assert ("WEAKUSDT", "regime-block", "signal-quality") in reasons
+    # A strong, uncapped, unblocked row records only its gate verdict.
+    assert [r for r in reasons if r[0] == "STRONGUSDT"] == [
+        ("STRONGUSDT", "ok", "pass")
+    ]

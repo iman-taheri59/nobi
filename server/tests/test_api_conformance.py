@@ -922,6 +922,20 @@ def test_auto_never_borrows_the_last_scanned_timeframe(tmp_path, monkeypatch):
     assert [r["reason"] for r in res["rejected"]] == ["timeframe-unavailable"]
 
 
+def test_auto_refuses_a_signal_below_the_composite_floor(tmp_path, monkeypatch):
+    """The admission floor (queue_policy.MIN_COMPOSITE) applies to auto too:
+    a LONG the dashboard colors amber/red is never an order candidate."""
+    main, b = _auto_fixture(tmp_path, monkeypatch)
+    main.EXEC_MODE.symbols = {"BTCUSDT": "auto"}
+    main._cached["signals_by_tf"]["15m"]["BTCUSDT"]["composite"] = 40.0
+
+    res = asyncio.run(main.auto_tick("15m"))
+
+    assert res["placed"] == 0
+    assert not b.positions
+    assert [r["reason"] for r in res["rejected"]] == ["score-low"]
+
+
 def test_auto_refuses_a_stale_signal_snapshot(tmp_path, monkeypatch):
     main, b = _auto_fixture(tmp_path, monkeypatch)
     main.EXEC_MODE.symbols = {"BTCUSDT": "auto"}

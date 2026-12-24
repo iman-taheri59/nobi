@@ -61,6 +61,20 @@ def test_open_candle_and_non_long_and_invalid_values_fail_closed():
         )["ok"]
 
 
+def test_composite_below_the_admission_floor_is_refused():
+    """The server enforces the line the dashboard already colors (<60 red)."""
+    below = queue_policy.describe(
+        "BTCUSDT", "15m", {**SIGNAL, "composite": queue_policy.MIN_COMPOSITE - 0.1},
+        BAR, now=BAR + 1000,
+    )
+    assert below["error"] == "queue-signal-score-low" and below["blocked"] is True
+    at_floor = queue_policy.describe(
+        "BTCUSDT", "15m", {**SIGNAL, "composite": queue_policy.MIN_COMPOSITE},
+        BAR, now=BAR + 1000,
+    )
+    assert at_floor["ok"]
+
+
 @pytest.fixture()
 def wired(tmp_path, monkeypatch):
     now = [BAR + 1000]

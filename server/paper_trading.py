@@ -52,6 +52,11 @@ RATE_TTL_S = max(5.0, float(os.getenv("NBX_RATE_TTL_S", "300")))
 # Conservative fill model: marketable limit → fill at next level + half spread
 SLIP_BPS = 6
 
+#: Event kinds that move realized PnL. `refresh_risk_triggers` sums exactly
+#: these over the day/week kill-switch windows, so `save()` must retain them
+#: across restarts even when they fall outside the 400-event display tail.
+REALIZED_KINDS = frozenset({"tp1", "partial", "close"})
+
 def _execution_plan_error(side: str, entry: float, stop: float, tp1: float,
                           tp2: float) -> tuple[str | None, float | None]:
     """Validate the unchanged plan against the rounded, executable fill.
@@ -239,7 +244,7 @@ class PaperBroker:
         now = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, UTC)
         day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         week_start = day_start - timedelta(days=day_start.weekday())
-        realized_kinds = {"tp1", "partial", "close"}
+        realized_kinds = REALIZED_KINDS
         equity = max(float(self.equity), 1e-9)
         daily_usd = 0.0
         weekly_usd = 0.0
@@ -388,6 +393,25 @@ class PaperBroker:
         self.state_recovery = {"at": int(time.time()), "reason": why, "recovered_from": str(path)}
         log.warning("paper state: %s (%s)", why, path)
 
+    def _retained_orders(self) -> list[OrderEvent]:
+        """What a restart must not lose: the last 400 events, plus every
+        realized exit inside the weekly kill-switch window.
+
+        `refresh_risk_triggers` sums tp1/partial/close events over day/week
+        windows from this list. Truncating to `orders[-400:]` alone dropped
+        realized exits older than the tail after a restart, so the daily and
+        weekly percentages silently under-counted and the kill switch could
+        miss a loss that had already happened.
+        """
+        n = len(self.orders)
+        keep_from = max(0, n - 400)
+        cutoff = time.time() - 8 * 86400  # windows look back at most 7 days
+        older_realized = [
+            e for e in self.orders[:keep_from]
+            if e.kind in REALIZED_KINDS and float(e.ts) >= cutoff
+        ]
+        return older_realized + list(self.orders[keep_from:])
+
     def save(self):
         """Write the account atomically: temp file, fsync, rename.
 
@@ -408,7 +432,7 @@ class PaperBroker:
             "max_drawdown_pct": self.max_drawdown_pct,
             "curve_started_at": self.curve_started_at,
             "positions": {k: v.__dict__ for k, v in self.positions.items()},
-            "orders": [e.__dict__ for e in self.orders[-400:]],
+            "orders": [e.__dict__ for e in self._retained_orders()],
             "halted": bool(self.halted or getattr(self.risk, "halted", False)),
             "halt_reasons": sorted(getattr(self.risk, "trigger_reasons", []) or []),
             "resumed_at": float(getattr(self.risk, "resumed_at", 0.0) or 0.0),
@@ -1002,35 +1026,53 @@ class PaperBroker:
             hit_tp1 = (pos.side == "buy" and mid >= pos.tp1) or (pos.side == "sell" and mid <= pos.tp1)
             hit_sl = (pos.side == "buy" and mid <= pos.stop) or (pos.side == "sell" and mid >= pos.stop)
             if hit_tp1 and not pos.tp1_filled:
-                pos.tp1_filled = True
-                changed = True
                 exit_qty = pos.filled_qty * 0.5
-                notional_tp1 = exit_qty * mid
-                rate = self._pos_rate(pos)
-                fee_tp1 = notional_tp1 * FEE_PCT
-                cost_basis_tp1 = pos.size_usd * 0.5
-                if pos.side == "buy":
-                    pnl_tp1 = (notional_tp1 - pos.size_quote * 0.5) / rate - fee_tp1 / rate
-                    self.cash += notional_tp1 / rate - fee_tp1 / rate
-                else:
-                    pnl_tp1 = (pos.size_quote * 0.5 - notional_tp1) / rate - fee_tp1 / rate
-                    self.cash -= notional_tp1 / rate + fee_tp1 / rate
-                pos.filled_qty -= exit_qty
-                pos.size_quote -= pos.size_quote * 0.5
-                pos.size_usd -= cost_basis_tp1
-                pos.realized_pnl += pnl_tp1
-                pos.state = "PARTIAL"
-                self.orders.append(OrderEvent(time.time(), "tp1", pos.symbol, pos.side, exit_qty, mid,
-                                              {"pnl_pct": diff, "pnl": pnl_tp1, "fee": fee_tp1,
-                                               "risk": pos.risk_usd,
-                                               "clientOrderId": pos.client_order_id}))
-            # trailing stop post-tp1
+                out_side = "sell" if pos.side == "buy" else "buy"
+                # TP1 is an exit like any other: walk the book, never fill at
+                # `mid`. A mid fill pretended the liquidity a print at the
+                # target does not prove — no depth check, no spread, so large
+                # TP1s "filled" 100% in accounts the book could not absorb.
+                spx, sold_qty = await self._execution_price(pos.symbol, out_side, exit_qty)
+                if spx and sold_qty and sold_qty > 0:
+                    # Single attempt: sell what the book takes of the TP1 half
+                    # (full when depth allows), release only that fraction's
+                    # cost basis, and mark TP1 done — the remainder rides with
+                    # the ratchet below. An empty book sells nothing and does
+                    # not arm the ratchet: the next scan retries, the same
+                    # contract `_close` uses for a residual.
+                    frac = min(1.0, sold_qty / pos.filled_qty) if pos.filled_qty > 0 else 0.0
+                    notional_tp1 = sold_qty * spx
+                    rate = self._pos_rate(pos)
+                    fee_tp1 = notional_tp1 * FEE_PCT
+                    cost_basis_tp1 = pos.size_usd * frac
+                    if pos.side == "buy":
+                        pnl_tp1 = (notional_tp1 - pos.size_quote * frac) / rate - fee_tp1 / rate
+                        self.cash += notional_tp1 / rate - fee_tp1 / rate
+                    else:
+                        pnl_tp1 = (pos.size_quote * frac - notional_tp1) / rate - fee_tp1 / rate
+                        self.cash -= notional_tp1 / rate + fee_tp1 / rate
+                    pos.filled_qty -= sold_qty
+                    pos.size_quote -= pos.size_quote * frac
+                    pos.size_usd -= cost_basis_tp1
+                    pos.realized_pnl += pnl_tp1
+                    pos.state = "PARTIAL"
+                    pos.tp1_filled = True
+                    changed = True
+                    self.orders.append(OrderEvent(time.time(), "tp1", pos.symbol, pos.side, sold_qty, spx,
+                                                  {"pnl_pct": diff, "pnl": pnl_tp1, "fee": fee_tp1,
+                                                   "risk": pos.risk_usd,
+                                                   "requested_exit_qty": exit_qty,
+                                                   "clientOrderId": pos.client_order_id}))
+            # Breakeven + entry fee ratchet after TP1: lock entry * (1 + fee)
+            # so the remainder exits net-flat. It does NOT trail the price —
+            # it moves once, to that fixed level (same number in the backtest
+            # and in journal.TRAIL_R).
             if pos.tp1_filled:
                 old_stop = pos.stop
                 if pos.side == "buy":
-                    pos.stop = max(pos.stop, pos.entry_price * 1.002)
+                    pos.stop = max(pos.stop, pos.entry_price * (1 + FEE_PCT))
                 else:
-                    pos.stop = min(pos.stop, pos.entry_price * 0.998)
+                    pos.stop = min(pos.stop, pos.entry_price * (1 - FEE_PCT))
                 changed = changed or pos.stop != old_stop
             stop_now = hit_sl or (
                 pos.tp1_filled and pos.filled_qty > 0
