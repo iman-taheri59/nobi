@@ -11,7 +11,7 @@ only a map.
 | Stage | Modules |
 |---|---|
 | Exchange I/O | `nobitex_client.py` (token-bucket REST client), `nobitex_signing.py` (Ed25519, server-side only), `nobitex_metadata.py`, `candle_cache.py`, `reference_feed.py`, `market_overview.py`, `upstream_logging.py` |
-| Data validity | `freshness.py` (age in bars, `stale`/`behind`/`ahead-of-clock`), `queue_policy.py` (closed candles only, bounded approval window) |
+| Data validity | `freshness.py` (age in bars, `stale`/`behind`/`ahead-of-clock`), `queue_policy.py` (closed candles only, bounded approval window, composite floor `NBX_MIN_COMPOSITE`) |
 | Scoring | `ta_engine.py` (EMA/ADX/RSI/MACD/Bollinger/ATR → 4 components → score), `fa_engine.py` (CoinGecko/DefiLlama/F&G + vetoes), `regime.py` (ADR-0050, shadow), `adaptive.py` (per-timeframe thresholds, reported not applied), `shadow_arms.py` (ADR-0051 A/B arms) |
 | Fusion & gates | `main.py` (`_composite`, `apply_vetoes`, scan loop, 95 routes), `gates.py` + `gate_ledger.py` (ADR-0022 shadow gates), `signal_intelligence.py`, `signal_evidence_view.py`, `signal_drift.py`, `signal_cycles.py` |
 | Risk & execution | `risk_engine.py` (k·ATR stops, caps, kill switch), `fees.py`, `exec_mode.py`, `paper_trading.py`, `live_execution.py`, `live_api.py`, `ws_execution.py`, `portfolio.py`, `money.py`, `units.py` |
