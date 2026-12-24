@@ -2,7 +2,7 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
-## Unreleased
+## 3.2.0
 
 - **Gzip for everything over 1 KB (quick win):** `GZipMiddleware(minimum_size=1024)` —
   the dashboard's ~660 KB `index.html` + ~113 KB `nbx-core.js` and the wide JSON

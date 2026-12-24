@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.en.md) · **فارسی**
 
-## بعدی (unreleased)
+## 3.2.0
 
 - **Gzip برای هر پاسخ بزرگ‌تر از ۱ کیلوبایت (بردِ سریع):** افزودن
   `GZipMiddleware(minimum_size=1024)` — `index.html` حدود ۶۶۰KB و `nbx-core.js`
