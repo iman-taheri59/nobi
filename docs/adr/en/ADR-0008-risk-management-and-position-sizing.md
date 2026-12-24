@@ -108,3 +108,19 @@ curl -s http://127.0.0.1:8000/api/risk/state | python -m json.tool | grep -A3 rr
 It does **not** recommend that the backtest ladder is better. If a backtest over a
 short window says `(2.0, 3.5)` is best, that number says nothing about the future.
 The bridge exists for a deliberate choice, not as a substitute for judgement.
+
+## Implementation amendment — 2026-12-24: the kill-switch thresholds are configuration
+
+The §2.4 thresholds (−3% daily, −6% weekly, 3 consecutive stops) used to be literals
+in two places inside `RiskEngine` — `triggers()` and a second latch inside
+`evaluate()` — so an operator could not change them without editing code, and
+editing one copy silently left the other. Following the same rule as
+`NBX_RR_LEVELS` / `NBX_RISK_K`:
+
+- each threshold is now one `RiskConfig` field — `daily_loss_pct`, `weekly_loss_pct`,
+  `consecutive_sl` — read by both sites (the duplicated `-3.0` is gone),
+- set with `NBX_DAILY_LOSS_PCT`, `NBX_WEEKLY_LOSS_PCT`, `NBX_CONSECUTIVE_SL`; an
+  unusable value keeps the documented default and says so in the log,
+- **the policy numbers do not change:** the defaults are exactly 3 / 6 / 3 — the
+  behaviour of §2.4 before this amendment. Making a threshold configurable is not a
+  recommendation to move it; that stays an operator decision with evidence behind it.

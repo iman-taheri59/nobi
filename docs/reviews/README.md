@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **فارسی**
 
-**آخرین به‌روزرسانی:** ۲۰۲۶-۱۱-۰۵ — کد: `main` پس از `bc11fda`؛ production: `capoy.ir` = 2.5.0 (`dcac952`)، در soak پایداری.
+**آخرین به‌روزرسانی:** ۲۰۲۶-۱۲-۲۴ — کد: `main` روی `69eca5a` (بازبینی معاملاتی و اصلاحات در PRهای #134/#135)؛ آخرین راستی‌آزماییِ یادداشت production: ۲۰۲۶-۱۱-۰۵ — `capoy.ir` = 2.5.0 (`dcac952`)، در soak پایداری.
 
 قاعدهٔ این پوشه: هر بازبینی **عکس لحظه‌ای** است و بازنویسی نمی‌شود. تنها سند
 زنده همین فایل است: می‌گوید هر یافته امروز کجاست و با کدام commit/تگ بسته شد.
@@ -22,6 +22,7 @@
 | ۲۰۲۶-۱۱-۰۴ | [`2026-11-04-review-of-reviews-and-capoy.fa.md`](2026-11-04-review-of-reviews-and-capoy.fa.md) · [en](2026-11-04-review-of-reviews-and-capoy.en.md) | بازبینیِ دو ورودی بیرونی + مشاهدهٔ production + وضعیت remediation (بخش ۹) | `2b5ea13` → `66e7575` |
 | ۲۰۲۶-۱۱-۰۴ | [`probes/independent-probes-2026-11-04.js`](probes/independent-probes-2026-11-04.js) · [`probes/capoy-readonly-export-2026-11-04.js`](probes/capoy-readonly-export-2026-11-04.js) | probe مستقل JS که اعداد بازبینی بالا را تولید کرد؛ exporter فقط‌خواندنی حساب Viewer | — |
 | ۲۰۲۶-۱۱-۰۵ | [`../ops/fa/soak-2026-11.md`](../ops/fa/soak-2026-11.md) | دفتر وقایع soak پایداری production (پیش‌شرط‌ها، baseline، چک روزانه) | 2.5.0 |
+| ۲۰۲۶-۱۲-۲۴ | [`2026-12-24-trading-signal-review.fa.md`](2026-12-24-trading-signal-review.fa.md) · [en](2026-12-24-trading-signal-review.en.md) | بازبینی سیگنال معاملاتی: ۸ یافته (کف کامپوزیت صف، هم‌ترازی مدل خروج، دروازهٔ ورود، enum کنار، پیکربندی کلیدهای توقف، نگه‌داری ۴۰۰ رویداد، عمق FA، defaults سایه‌ای) — هر ۸ در PR #134 اعمال شد | `2f40d71` → `1ad00e0` |
 
 ## ماتریس یافته‌ها → وضعیت
 
@@ -91,3 +92,20 @@
 | ۲۰۲۶-۱۱-۰۴ | انتشارهای 2.3.0–2.3.4، 2.4.0 (ADR-0049 هشدار قیمت)، CI سبز |
 | ۲۰۲۶-۱۱-۰۵ | انتشار 2.5.0 (`dcac952`)؛ deploy production ۰۷:۱۹Z؛ شروع soak |
 | ۲۰۲۶-۱۱-۰۵ | ابزار ops: `update_arvan --backup` با `state_backup` (`45c4f32`)، probe صرافی همسان با سرویس (`904d70a`)، snapshot و Secure cookie (`255ddc7`)، `market_archive` (`c6dc001`)، `build` در health (`bc11fda`) |
+| ۲۰۲۶-۱۲-۲۴ | بازبینی معاملاتی `2026-12-24-trading-signal-review` (۸ یافته)؛ اصلاحات در PR #134 (`1ad00e0`) merge شد، بهداشت مخزن در PR #135 (`69eca5a`)، و داکیومنت‌ها در PR داکیومنتِ بعدی |
+
+## وضعیت یافته‌های بازبینی ۲۰۲۶-۱۲-۲۴
+
+عکس لحظه‌ای: [`2026-12-24-trading-signal-review.fa.md`](2026-12-24-trading-signal-review.fa.md) · [en](2026-12-24-trading-signal-review.en.md).
+هر هشت توصیه در PR #134 اعمال شد؛ شواهد در `server/tests/` است (۲۱۷۲ passed، +۱۵).
+
+| # | یافته | وضعیت | شاهد |
+|---|-------|-------|------|
+| ۱ | صف/auto-approve کف کامپوزیت نداشت؛ `score-low` مرده بود | ✅ بسته | `queue_policy.MIN_COMPOSITE` (`NBX_MIN_COMPOSITE`، پیش‌فرض ۶۰) و `_composite_admissible`؛ رد با `queue-signal-score-low` |
+| ۲ | استای پس از TP1 در بک‌تست و پرکردن TP1 پِیپر با قدم‌زدنِ دفترِ زنده نمی‌خواند | ✅ بسته | استای بک‌تست `entry × (1 + fee)`؛ TP1 پِیپر با `_execution_price`؛ `BASIS_CAVEAT` کامل‌تر شد |
+| ۳ | شرط مردهٔ `max_open` در دروازهٔ ورود بک‌تست | ✅ بسته | دروازه به شرط کنار/پوزیشن محدود شد؛ `max_concurrent` فقط provenance |
+| ۴ | تفسیر ناسازگارِ `side` بین endpointها | ✅ بسته | enum سخت `buy/long/sell/short` در `risk_whatif` و `_paper_order_impl` |
+| ۵ | آستانه‌های کلیدهای توقف در دو جا hardcoded بود | ✅ بسته | فیلدهای `RiskConfig` + envهای `NBX_*`؛ پیش‌فرض‌ها بدون تغییر (۳/۶/۳) |
+| ۶ | `[-400:]` در `save()` رویدادهای تحقق‌یافته را بعد از ری‌استارت می‌انداخت | ✅ بسته | `_retained_orders()` رویدادهای `tp1`/`partial`/`close` تا ۸ روز را نگه می‌دارد |
+| ۷ | `min()` نامتقارنِ عمق FA | ✅ بسته (صریح) | بازنویسی penalty-only + `score_basis.depth_adjustment`؛ پاداش متقارن تصمیم باز ماند |
+| ۸ | گیت‌ها/ریژیم پیش‌فرض shadow (ADR-0022/0050) | ✅ مستند، بدون تغییر | `.env.example` می‌گوید shadow عمدی است؛ هیچ default عوض نشد |

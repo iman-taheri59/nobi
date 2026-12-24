@@ -4,6 +4,55 @@
 
 ## Unreleased
 
+- **Composite admission floor for every order path (review fix, PR #134):** a LONG
+  whose composite is below `NBX_MIN_COMPOSITE` (default **60** — the dashboard's
+  emerald threshold) is no longer an order candidate anywhere: `queue_policy.describe`
+  refuses with the new `queue-signal-score-low`, `auto_tick` skips it, and
+  `auto_approve_tick` never considers it (fail-closed on missing/junk values). The
+  journal's `signal_cycles.complete` now actually writes the `score-low`, `fa-veto`
+  and `regime-block` reasons it always advertised (read from the snapshot), and the
+  dead `liquidity-low` taxonomy entry was removed — book liquidity is already judged
+  by the market gates.
+- **Backtest/paper exit-model parity (review fix):** paper TP1 now fills through the
+  book (`_execution_price`) with the same one-attempt contract as a full close — an
+  empty book retries on the next scan instead of pretending a mid fill, and a thin
+  book sells only what it can. The backtest's post-TP1 stop is now `entry × (1 + fee)`
+  — the same number the live paper broker ratchets to (`entry × 1.002`) — instead of
+  plain breakeven; the misleading "trailing stop" comment was corrected (it is a fixed
+  breakeven+fee ratchet, not price trailing) and `BASIS_CAVEAT` now states that
+  portfolio-level limits are not modeled by the single-symbol runner.
+- **Honest backtest entry gate:** the dead `len(positions) < max_open` clause is gone;
+  a run holds at most one position per market, and `max_concurrent` remains
+  provenance-only in `effective_config`.
+- **Strict `side` enum:** `/api/risk/whatif` accepts only `buy`/`long`/`sell`/`short`
+  (anything else used to be silently projected as a *sell*) and `/api/paper/order`
+  refuses an unknown side before any sizing.
+- **Kill-switch thresholds are configuration:** `RiskConfig.daily_loss_pct` /
+  `weekly_loss_pct` / `consecutive_sl` (defaults 3 / 6 / 3 — byte-identical to the
+  old literals) with `NBX_DAILY_LOSS_PCT`, `NBX_WEEKLY_LOSS_PCT`, `NBX_CONSECUTIVE_SL`;
+  the duplicated `-3.0` inside `evaluate()` now reads the same field as `triggers()`.
+- **Realized exits survive restarts:** `save()` keeps every `tp1`/`partial`/`close`
+  event inside an 8-day window in addition to the last 400 events, so the daily/weekly
+  kill-switch windows no longer under-count after a restart on an event-heavy day.
+- **FA depth adjustment is explicit penalty-only:** the `min(score, score + …)` idiom
+  was rewritten as `score += min(0, …)` (numerically identical) and `score_basis`
+  now publishes `depth_adjustment: "penalty-only"`; a symmetric bonus remains an open
+  product decision.
+- **Shadow defaults documented:** both `.env.example` files now say that
+  `NBX_REGIME_GATE=shadow` (ADR-0050) and `NBX_GATES=1` (ADR-0022, reporting-only)
+  are deliberate and how to enable enforcement.
+- **Repository hygiene (PR #135):** removed the orphaned `deploy/transfer-2.2.*`
+  source bundles (~5.9 MB, unreferenced) from the tree (blobs stay in history), added
+  `*.log` to `.gitignore` (the phase-2 review logs stay tracked as cited evidence),
+  and deleted 47 merged stale branches.
+- **Documentation pass:** changelog entries retro-filled for PRs #134/#135, the
+  ADR-0008 amendment (kill-switch thresholds configurable), `AGENTS.md` working
+  version fixed (2.5.7 → 3.1.0), ADR index counts corrected (60/60), review reports
+  archived under `docs/reviews/`, `server/README.md` module map updated.
+- **Review:** full-suite **2172 passed** (2157 before; +15 tests) plus mypy/ruff
+  clean; the review itself is archived at
+  [`docs/reviews/2026-12-24-trading-signal-review.en.md`](docs/reviews/2026-12-24-trading-signal-review.en.md).
+
 ## 3.1.0
 
 - **Fear & Greed is informational only:** fresh readings no longer affect FA scoring or generate a new `extreme-fear` veto. The value and source time remain diagnostic evidence, and `NBX_FNG_SEVERE_MAX` is retained only for compatibility/diagnostics; explicit or historical `extreme-fear` handling and independent vetoes such as `thin-tvl` and `premium-stretched` remain.

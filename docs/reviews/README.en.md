@@ -2,7 +2,7 @@
 
 **English** · [فارسی](README.md)
 
-**Last updated:** 2026-11-05 — code: `main` at `bc11fda`; production: `capoy.ir` = 2.5.0 (`dcac952`), in a stability soak.
+**Last updated:** 2026-12-24 — code: `main` at `69eca5a` (trading review + fixes in PRs #134/#135); production note last verified 2026-11-05: `capoy.ir` = 2.5.0 (`dcac952`), in a stability soak.
 
 Rule of this folder: every review is a **snapshot** and is never rewritten.
 The only living document is this file: it says where each finding stands today
@@ -22,6 +22,7 @@ file is current and the review is dated.
 | 2026-11-04 | [`2026-11-04-review-of-reviews-and-capoy.en.md`](2026-11-04-review-of-reviews-and-capoy.en.md) · [fa](2026-11-04-review-of-reviews-and-capoy.fa.md) | Second pass over the two external inputs + production observation + remediation status (§9) | `2b5ea13` → `66e7575` |
 | 2026-11-04 | [`probes/independent-probes-2026-11-04.js`](probes/independent-probes-2026-11-04.js) · [`probes/capoy-readonly-export-2026-11-04.js`](probes/capoy-readonly-export-2026-11-04.js) | Independent JS probe behind the numbers above; read-only Viewer exporter | — |
 | 2026-11-05 | [`../ops/en/soak-2026-11.md`](../ops/en/soak-2026-11.md) | Production stability-soak log (preconditions, baseline, daily check) | 2.5.0 |
+| 2026-12-24 | [`2026-12-24-trading-signal-review.en.md`](2026-12-24-trading-signal-review.en.md) · [fa](2026-12-24-trading-signal-review.fa.md) | Trading-signal review: 8 findings (queue composite floor, exit-model parity, entry gate, side enum, kill-switch config, 400-event retention, FA depth, shadow defaults) — all 8 applied in PR #134 | `2f40d71` → `1ad00e0` |
 
 ## Findings → status matrix
 
@@ -91,3 +92,20 @@ itself consolidates the two external inputs and the comprehensive audit.
 | 2026-11-04 | releases 2.3.0–2.3.4, 2.4.0 (ADR-0049 price alerts), CI green |
 | 2026-11-05 | release 2.5.0 (`dcac952`); production deploy 07:19Z; soak start |
 | 2026-11-05 | ops tooling: `update_arvan --backup` via `state_backup` (`45c4f32`), exchange probe aligned with the service (`904d70a`), snapshot + Secure cookie (`255ddc7`), `market_archive` (`c6dc001`), `build` in health (`bc11fda`) |
+| 2026-12-24 | trading review `2026-12-24-trading-signal-review` (8 findings); fixes merged in PR #134 (`1ad00e0`), repo hygiene in PR #135 (`69eca5a`); docs updated in the follow-up docs PR |
+
+## 2026-12-24 trading review — finding status
+
+Snapshot: [`2026-12-24-trading-signal-review.en.md`](2026-12-24-trading-signal-review.en.md) · [fa](2026-12-24-trading-signal-review.fa.md).
+All eight recommendations were applied in PR #134; evidence is `server/tests/` (2172 passed, +15).
+
+| # | Finding | Status | Evidence |
+|---|---------|--------|----------|
+| 1 | Queue/auto-approve had no composite floor; `score-low` was dead | ✅ closed | `queue_policy.MIN_COMPOSITE` (`NBX_MIN_COMPOSITE`, default 60), `_composite_admissible`; refused as `queue-signal-score-low` |
+| 2 | Backtest post-TP1 stop and paper TP1 fill differed from the live book walk | ✅ closed | backtest stop `entry × (1 + fee)`; paper TP1 via `_execution_price`; `BASIS_CAVEAT` extended |
+| 3 | Dead `max_open` clause in the backtest entry gate | ✅ closed | gate reduced to the side/position check; `max_concurrent` provenance-only |
+| 4 | Inconsistent `side` parsing across endpoints | ✅ closed | strict `buy/long/sell/short` enum in `risk_whatif` and `_paper_order_impl` |
+| 5 | Kill-switch thresholds hardcoded in two places | ✅ closed | `RiskConfig.daily_loss_pct` / `weekly_loss_pct` / `consecutive_sl` + `NBX_*` env; defaults unchanged (3/6/3) |
+| 6 | `save()`'s `[-400:]` dropped realized exits after restart | ✅ closed | `_retained_orders()` keeps 8 days of `tp1`/`partial`/`close` beyond the 400-event tail |
+| 7 | FA `depth` used an asymmetric `min()` transform | ✅ closed (explicit) | penalty-only rewrite + `score_basis.depth_adjustment`; symmetric bonus left as an open product decision |
+| 8 | Gates/regime shadow by default (ADR-0022/0050) | ✅ documented, unchanged | `.env.example` states shadow is deliberate; no default changed |
