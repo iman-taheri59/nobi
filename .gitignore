@@ -45,6 +45,9 @@ node_modules/
 coverage.xml
 htmlcov/
 
+# Stray run logs (review evidence under docs/analysis stays tracked on purpose)
+*.log
+
 # Display-only provider metadata and downloaded logos
 server/coin_cache/
 server/live_execution.db
