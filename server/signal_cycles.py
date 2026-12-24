@@ -161,8 +161,9 @@ def complete(
             # the scan actually produced: the admission floor (queue_policy),
             # the FA veto cap and the regime gate. Without this the taxonomy
             # in _GROUPS advertised codes nothing ever wrote.
+            raw_comp = snap.get("composite")
             try:
-                comp = float(snap.get("composite")) if snap.get("composite") is not None else None
+                comp = float(raw_comp) if raw_comp is not None else None
             except (TypeError, ValueError):
                 comp = None
             if comp is not None and math.isfinite(comp) and comp < queue_policy.MIN_COMPOSITE:

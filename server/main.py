@@ -5060,8 +5060,11 @@ def _composite_admissible(snap: Any) -> bool:
     preferred >=60, but the server would still approve any finite LONG.
     Fail-closed: a missing or unparsable composite is not admissible.
     """
+    raw = (snap or {}).get("composite")
+    if raw is None:
+        return False
     try:
-        score = float((snap or {}).get("composite"))
+        score = float(raw)
     except (TypeError, ValueError):
         return False
     return math.isfinite(score) and score >= queue_policy.MIN_COMPOSITE

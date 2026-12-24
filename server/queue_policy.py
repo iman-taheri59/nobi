@@ -153,7 +153,10 @@ def describe(
             usable = usable and score is not None and math.isfinite(float(score))
         except (TypeError, ValueError, OverflowError):
             usable = False
-        if not usable:
+        if not usable or score is None:
+            # `score is None` is unreachable when usable (it implies a finite
+            # composite), but stating it keeps the fail-closed path explicit
+            # — and lets the type checker see a non-Optional below.
             error = "queue-signal-values-invalid"
         elif float(score) < MIN_COMPOSITE:
             # Admission floor: the UI already colors <60 as not-a-candidate;
