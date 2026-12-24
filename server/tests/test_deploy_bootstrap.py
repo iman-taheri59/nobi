@@ -27,6 +27,18 @@ former `v*` glob (`test_sudoers_has_no_argument_globs` and
 `--reset` and `--force` are not in any rule, so a compromised deploy key cannot
 hard-reset the checkout from CI. The tests below execute the remote body with
 `ssh`/`sudo` stubbed, because the failure modes are shell ones.
+
+The privilege check is two-branch (design C). The step asks the box what sudo
+actually admits (`sudo -n -l`): if the exact-tag pin for THIS tag is listed,
+the run is *precise* — one root call with `--ref $tag`, as above. If it is not
+(the first deploy of any new tag can never have its own pin: the pins ship
+inside the release being deployed), the run is *guarded*: the remote body runs
+`--check` first, parses the incoming `origin/main` the script prints, compares
+it against the tag commit this run validated (`$6`, the same text channel as
+`$1`), and only then — and only on a match — installs without `--ref`. A body
+that cannot prove the match refuses before the install; the post-deploy commit
+check stays as the backstop. Both branches keep the root call inside the
+sudoers rules; neither ever needs a server-side act to add a rule.
 """
 
 from __future__ import annotations
@@ -125,14 +137,22 @@ def _names(script: str, *arms: str) -> dict[str, str]:
 
 def _dispatch(tmp_path: Path, installed_script: str, step: str = "Update",
               *, readable: bool = True,
-              caps: tuple[str, str, str] | None = None) -> tuple[str, int, str]:
+              caps: tuple[str, str, str] | None = None,
+              pin: str = "yes", sha: str = "0123456789abcdef",
+              target: str = "0123456") -> tuple[str, int, str]:
     """Run the remote script with `sudo` replaced by a recorder.
 
     The probe reads the script with a plain `cat`; the update path calls
     `sudo -n <script> <flags>`. The stub strips the `-n` and records the
-    command line, which is what the release is being judged on. An unreadable
-    script (`readable=False`, mode 000) must degrade to "every flag is
-    missing", never to a crash in the probe.
+    command line, which is what the release is being judged on. When the
+    recorded line carries `--check`, the stub also answers the way the
+    system script does on a box whose origin/main differs from its checkout
+    — `incoming: <old> -> <target>` — which is what the guarded path
+    parses. The body's inputs are $1..$6 (tag, ref/unit/keep caps, pin,
+    validated tag commit): `pin`/`sha`/`target` let a test drive either
+    branch without a real box. An unreadable script (`readable=False`, mode
+    000) must degrade to "every flag is missing", never to a crash in the
+    probe.
     """
     if caps is None:
         # Derive the caps by running the real probe on the script, exactly as
@@ -159,8 +179,13 @@ def _dispatch(tmp_path: Path, installed_script: str, step: str = "Update",
     (fake_bin / "sudo").write_text(
         "#!/bin/sh\n"
         # `sudo -n <script> <flags>` -> strip the -n, record the command line,
-        # which is what the release is being judged on.
+        # which is what the release is being judged on. A `--check` call also
+        # answers the way the system script does: what is incoming on the box.
         'if [ "$1" = "-n" ]; then shift; fi\n'
+        'case " $* " in *" --check "*)\n'
+        '  printf "    incoming: abc1234 -> %s\\n" "$FAKE_TARGET"\n'
+        '  ;;\n'
+        'esac\n'
         f'echo "$*" >> {log}\n'
         "exit 0\n",
         encoding="utf-8")
@@ -170,8 +195,10 @@ def _dispatch(tmp_path: Path, installed_script: str, step: str = "Update",
     path.write_text(script, encoding="utf-8")
     # The box does not inherit the runner's environment: the only way the tag
     # can arrive is the way the ssh command line sends it, as `$1`.
-    env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)}
-    out = subprocess.run(["bash", str(path), "v2.5.8", ref, unit, keep],
+    env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path),
+           "FAKE_TARGET": target}
+    out = subprocess.run(["bash", str(path), "v2.5.8", ref, unit, keep,
+                          pin, sha],
                          capture_output=True, text=True, env=env, encoding="utf-8")
     called = log.read_text(encoding="utf-8").strip() if log.exists() else ""
     return called, out.returncode, out.stdout + out.stderr
@@ -196,9 +223,11 @@ def test_a_new_flag_is_not_sent_to_an_old_script(tmp_path):
     # The old parser gets only what it understands — a run that adds a flag to
     # the list before checking for it is exactly how `unknown argument:
     # --keep-local-edits` happened on 2.5.8's step 8.
-    # `sudo -n bash -c "bash <script> <flags>"` — the stub records the inner
-    # command line, which is what the release is judged on.
-    assert called == f"{tmp_path / 'box' / 'update_arvan.sh'} --yes --backup --verify", log
+    # Guarded path (no --ref for a script that cannot parse it): the `--check`
+    # guard runs first, then the install in the one shape it understands.
+    lines = called.splitlines()
+    assert lines[0] == f"{tmp_path / 'box' / 'update_arvan.sh'} --check", lines
+    assert lines[1] == f"{tmp_path / 'box' / 'update_arvan.sh'} --yes --backup --verify", lines
     assert "the script has no --ref" in log, "the fallback has to say it fell back"
 
 
@@ -242,7 +271,8 @@ def test_the_tag_never_travels_through_the_shell_twice():
     """`${{ inputs.tag }}` is a dispatch input: it goes in through `env:`, so the
     remote script sees a variable and not a nested quoted expression."""
     step = _update_step()
-    assert step["env"] == {"TAG": "${{ inputs.tag }}"}
+    assert step["env"] == {"TAG": "${{ inputs.tag }}",
+                           "TAG_SHA": "${{ steps.tag.outputs.sha }}"}
     run = step["run"]
     assert "${{" not in run, "a GitHub expression inside the remote heredoc is a quoting trap"
     assert 'tag="$1"' in run
@@ -363,6 +393,13 @@ def test_the_whole_step_runs_with_the_capability_answers_expanded(tmp_path):
     (fake_bin / "sudo").write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "-n" ]; then shift; fi\n'
+        # `sudo -n -l` is the pin probe: this box lists the exact-tag pin, so
+        # the step must take the precise branch and send `--ref`.
+        'if [ "$1" = "-l" ]; then\n'
+        '  printf "%s\\n" "User deploy may run the following commands:" \\\n'
+        '    "    (root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v2.5.8"\n'
+        '  exit 0\n'
+        'fi\n'
         f'echo "$*" >> {log}\n'
         "exit 0\n", encoding="utf-8")
     for stub in (fake_bin / "ssh", fake_bin / "sudo"):
@@ -376,7 +413,8 @@ def test_the_whole_step_runs_with_the_capability_answers_expanded(tmp_path):
         path = tmp_path / f"{step.replace(' ', '_')}.sh"
         path.write_text(text, encoding="utf-8")
         env = {"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(fake_home),
-               "TAG": "v2.5.8"}
+               "TAG": "v2.5.8",
+               "TAG_SHA": "0123456789abcdef0123456789abcdef01234567"}
         log.write_text("", encoding="utf-8")
         out = subprocess.run(["/bin/bash", "-c", f"cd {tmp_path} && /bin/bash {path}"],
                              capture_output=True, text=True, encoding="utf-8", env=env)
@@ -390,6 +428,58 @@ def test_the_whole_step_runs_with_the_capability_answers_expanded(tmp_path):
         assert "--keep-local-edits" in called, called
         assert "--ref v2.5.8" in called, called
         assert "unknown argument" not in out.stdout + out.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the runner side is a shell")
+def test_no_pin_takes_the_guarded_path_and_still_installs(tmp_path):
+    """Design C: no exact-tag pin on the box — the normal state for the first
+    deploy of any new tag, since the pins ship inside the release being
+    deployed — must not fail and must not send `--ref` the rules do not
+    admit. The guard proves origin/main IS the tag, then installs without it.
+    """
+    called, code, log = _dispatch(tmp_path, NEW_SCRIPT, pin="no")
+    assert code == 0, log
+    lines = called.splitlines()
+    assert lines[0].endswith("--check --keep-local-edits --accept-unit-change"), lines
+    assert "--ref" not in lines[0], lines
+    assert lines[1].endswith(
+        "--yes --backup --verify --keep-local-edits --accept-unit-change"), lines
+    assert "--ref" not in lines[1], lines
+    assert str(tmp_path / "box" / "update_arvan.sh") in lines[0] + lines[1], lines
+    assert "no sudoers pin" in log, log
+    assert "guard passed" in log, log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the remote side is a POSIX shell")
+def test_guarded_path_refuses_when_origin_main_is_not_the_tag(tmp_path):
+    """The guard is the point of the redesign: if the box's origin/main is not
+    the commit this run validated, nothing may be installed — not the tag,
+    not a stale main, not a shell that printed nothing parseable. The run
+    goes red; the box stays where it was.
+    """
+    called, code, log = _dispatch(tmp_path, NEW_SCRIPT, pin="no",
+                                  target="fffffff")
+    assert code != 0, log
+    assert "--yes" not in called, f"the install ran without the guard passing: {called}"
+    assert called.count("--check") == 1, called
+    assert "cannot prove origin/main" in log, log
+    assert "nothing is installed" in log, log
+
+
+def test_the_pin_probe_and_validated_commit_ride_the_ssh_line():
+    """The runner asks the box what sudo actually admits (`sudo -n -l`), and
+    both answers the body needs — the pin and the commit this run validated —
+    travel as plain arguments on the ssh line. Never as GitHub expressions
+    inside the heredoc (a quoting trap), never read from an environment the
+    box does not inherit.
+    """
+    for name in ("Update", "Dry run"):
+        run = _step(name)["run"]
+        assert '"sudo -n -l"' in run, name
+        assert 'case "$SUDO_LIST" in *"--ref $TAG"*) PIN=yes' in run, name
+        assert "$CAP_KEEP $PIN $TAG_SHA" in run, name
+        assert "${{ steps.tag.outputs.sha }}" not in run, (
+            f"{name} reads a GitHub expression inside the run text")
 
 
 def test_the_root_call_is_the_sudoers_pinned_one() -> None:

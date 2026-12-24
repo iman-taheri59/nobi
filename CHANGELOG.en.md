@@ -2,6 +2,23 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 3.2.1
+
+- **Deploys with zero server acts (design C):** `deploy.yml` no longer needs a
+  hand-installed per-tag sudoers pin on the box for every release. The workflow
+  asks the box what sudo actually admits (`sudo -n -l`) before any root call:
+  pin present → the previous precise path with `--ref`; pin absent — the normal
+  state for a tag's first deploy, since the pins ship inside the release — the
+  guarded path proves via `--check` that the box's origin/main IS this tag and
+  installs only on an exact match with the commit this run validated, refusing
+  before the install otherwise. The post-deploy proof stays; `deploy` still
+  cannot become root except through the pinned sudoers rules; `--reset`/
+  `--force` stay dead; sudo-rs compatible (no argv globs). The exact-tag pins
+  are still added every release (precise path + manual root runs on the box).
+- **Includes the 3.2.0 changes as well;** because the workflow reads from
+  `main`, production goes straight from 3.1.0 to 3.2.1 with this release (3.2.0
+  was never deployed — its published Release stays as is).
+
 ## 3.2.0
 
 - **Gzip for everything over 1 KB (quick win):** `GZipMiddleware(minimum_size=1024)` —
