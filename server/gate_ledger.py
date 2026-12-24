@@ -92,6 +92,10 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(path or DB_PATH)
     conn = sqlite3.connect(str(p), timeout=10)
     conn.row_factory = sqlite3.Row
+    # WAL + NORMAL: the ledger is written by the scanner and read by the
+    # dashboard at the same time (same tradeoff as journal.py).
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     ensure(conn)
     return conn
 

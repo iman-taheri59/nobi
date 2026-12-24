@@ -4,6 +4,28 @@
 
 ## Unreleased
 
+- **Gzip for everything over 1 KB (quick win):** `GZipMiddleware(minimum_size=1024)` —
+  the dashboard's ~660 KB `index.html` + ~113 KB `nbx-core.js` and the wide JSON
+  answers (universe, signals, reports) now travel compressed to any client that
+  advertises gzip; `Accept-Encoding: identity` still gets the original bytes.
+- **WAL on every writer database:** `auth`, `gate_ledger` and `live_execution`
+  now open with `journal_mode=WAL` + `synchronous=NORMAL` — the same tradeoff
+  `journal.py` already documented (readers no longer queue behind a writer; a
+  crash mid-write cannot corrupt the file; a power cut can lose the last commit,
+  never the file). `price_alerts`/`signal_cycles` inherit WAL through
+  `journal.connect`. Backups needed no change: `state_backup` snapshots with
+  SQLite's online backup API and restore already checks `-wal`/`-shm` sidecars.
+- **Closed-bar windows keep their bytes longer:** `closed_candle_ttl_s(tf_s)` =
+  `max(1800, tf_s + 600)` replaces the cache-wide 30-minute TTL for
+  `forming=False` reads — one bar plus a correction buffer, and the old window
+  key is never read again after the next boundary anyway. 1m/15m behave exactly
+  as before (1800 s); 1h becomes 4200 s and D 87000 s, so a second caller
+  (journal, backtest, another scan) inside the same window no longer refetches
+  identical closed bytes from the exchange. Forming reads keep `LIVE_CANDLE_TTL_S`.
+- **Scan baseline in the log:** every `_scan_loop_tick` now writes
+  `scan: <tf> ok|FAILED in <s>s (scored=N, runs=N)` — `/api/health` only keeps
+  the last duration, the log keeps the history, so "is the scan getting slower?"
+  is answerable from grep instead of from somebody watching the endpoint.
 - **Composite admission floor for every order path (review fix, PR #134):** a LONG
   whose composite is below `NBX_MIN_COMPOSITE` (default **60** — the dashboard's
   emerald threshold) is no longer an order candidate anywhere: `queue_policy.describe`

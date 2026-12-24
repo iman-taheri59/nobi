@@ -203,6 +203,12 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # WAL: session/usage reads must not queue behind a writer, and a crash
+    # mid-write must not leave the auth database corrupt. synchronous=NORMAL
+    # is the same deliberate tradeoff journal.py makes (durable across process
+    # crashes; a power cut can lose the last commit, never the file).
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     if str(path) not in _ready:
         conn.executescript(_SCHEMA)
         conn.commit()

@@ -131,6 +131,28 @@ UDF_REFUSAL_TTL_S = float(os.getenv("NBX_UDF_REFUSAL_TTL_S", "21600"))
 #: bar. One minute: the socket refreshes the same bar every ~10 s when a
 #: position is open; without one, this is the chart's clock.
 LIVE_CANDLE_TTL_S = float(os.getenv("NBX_LIVE_CANDLE_TTL_S", "60"))
+#: Floor for closed-bar windows: never shorter than the cache-wide TTL, so a
+#: 1-minute or 15-minute window keeps exactly the behaviour it had before this
+#: existed (1800 s). Longer timeframes gain the difference.
+CLOSED_CANDLE_TTL_FLOOR_S = 1800
+
+
+def closed_candle_ttl_s(tf_s: int) -> int:
+    """How long a *closed-bar* window may be reused (one bar + a correction buffer).
+
+    The cache key of a closed-bar request (`from_ts`/`now`) slides only at the
+    bar boundary, and everything inside the window is final once the venue's
+    grace has passed — so a re-read inside the same window asks for bytes that
+    cannot have changed. Before this, the cache-wide 30-minute TTL applied:
+    a 1h window re-requested 31 minutes later (journal, backtest, second scan
+    caller with the same `count`) refetched identical data from the exchange.
+
+    The old key is never read again after the next boundary, so this TTL only
+    has to cover re-reads *within* the current window, plus a buffer for a
+    venue correction right after the close. Floor = cache-wide TTL, so short
+    timeframes behave exactly as before.
+    """
+    return max(CLOSED_CANDLE_TTL_FLOOR_S, int(tf_s) + 600)
 
 
 class UpstreamUnavailable(ClientError):
@@ -490,8 +512,12 @@ class NobitexClient:
 
         ``forming=False`` (the scan, the journal, every backtest): the request
         ends on the start of the current bar, so the exchange answers with
-        closed bars only, and the answer is cached for the cache-wide TTL. This
-        is what every signal is scored on and it does not change here.
+        closed bars only, and the answer is cached for
+        `closed_candle_ttl_s(tf_s)` — one bar plus a correction buffer, never
+        shorter than the cache-wide TTL (2026-12-24: identical data was being
+        refetched after 30 minutes by a second caller inside the same window).
+        The bytes are final either way; this is what every signal is scored on
+        and the scoring does not change here.
 
         ``forming=True`` (the chart route only, 2.5.4): the request ends *now*,
         so the exchange includes the bar that is still forming, and the answer
@@ -506,7 +532,7 @@ class NobitexClient:
         now = (wall // tf_s) * tf_s
         from_ts = now - count * tf_s
         cache_res = res + "-forming" if forming else res
-        ttl = LIVE_CANDLE_TTL_S if forming else None
+        ttl = LIVE_CANDLE_TTL_S if forming else closed_candle_ttl_s(tf_s)
         to_req = wall if forming else now
         # use cache when present
         cached = CANDLE_CACHE.load(symbol.upper(), cache_res, from_ts, now, ttl=ttl)

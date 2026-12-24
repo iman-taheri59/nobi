@@ -38,6 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.gzip import GZipMiddleware
 
 import _env  # noqa: F401 — must precede every module that reads os.environ
 import adaptive
@@ -592,6 +593,14 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["content-type", "x-api-token", "x-csrf-token", "authorization"],
 )
+
+# The dashboard is one ~660 KB HTML file plus a ~113 KB script, both served
+# whole; JSON answers are wide (universe, signals, reports). Gzip cuts the
+# first load to a fraction of that on any connection. Responses under 1 KB
+# are left alone — compressing them costs more than it saves. WebSockets and
+# SSE pass through untouched (this middleware only rewrites HTTP responses
+# that carry a body).
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.include_router(auth_api.router)
 app.include_router(setup_api.router)
@@ -1988,18 +1997,30 @@ async def _scan_loop_tick(tf: str) -> bool:
         ok = False
         log.warning("scheduled scan failed: %s", e)
         errorlog.capture(source="task.scan-loop", exc=e, message="scheduled scan failed")
+    duration_s = round(time.time() - started, 1)
     prev = _cached.get("scan_loop") or {}
     _cached["scan_loop"] = {
         **prev,
         "last_at": started,
         "last_ok": ok,
-        "last_duration_s": round(time.time() - started, 1),
+        "last_duration_s": duration_s,
         "runs": int(prev.get("runs") or 0) + 1,
         "tf": tf,
         "last_completed_at": time.time(),
         "last_scored": len(_cached.get("signals_by_tf", {}).get(tf) or {}),
         "last_freshness": scan_freshness_block(_cached.get("signals_bars", {}).get(tf) or {}, tf),
     }
+    # The health endpoint only shows the *last* duration; this line is the
+    # baseline record — one greppable entry per scan, so "is the scan getting
+    # slower?" has an answer that does not depend on somebody watching /api/health.
+    log.info(
+        "scan: %s %s in %.1fs (scored=%d, runs=%d)",
+        tf,
+        "ok" if ok else "FAILED",
+        duration_s,
+        int(_cached["scan_loop"].get("last_scored") or 0),
+        int(_cached["scan_loop"].get("runs") or 0),
+    )
     return ok
 
 
