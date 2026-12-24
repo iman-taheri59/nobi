@@ -153,6 +153,18 @@ def test_missing_symbol_or_size_is_refused_before_anything_is_booked(client, bro
     assert broker.positions == {}
 
 
+def test_an_unknown_side_is_refused_before_any_sizing(client, broker):
+    """A non-buy/sell side must not reach `_execution_price`, which treats
+    anything that is not "buy" as a sell and walks the wrong side of the book."""
+    r = client.post("/api/paper/order", json={
+        "symbol": "BTCUSDT", "side": "banana", "qty": 0.01,
+        "price": 73_040.0, "stop": 72_000.0,
+    }).json()
+    assert "side" in str(r.get("error", "")), r
+    assert broker.positions == {}
+    assert not broker.orders  # refused before the broker booked anything
+
+
 def test_the_kill_switch_stops_the_route_at_the_broker(client, broker):
     broker.halted = True
     r = client.post("/api/paper/order", json={

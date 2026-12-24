@@ -268,7 +268,7 @@ def test_post_tp1_stop_in_the_same_candle_is_conservative_and_ambiguous():
 
     df = _frame([100.0] * 33)
     df.loc[31, "h"] = 104.0
-    df.loc[31, "l"] = 99.5  # above original 98 stop, below new 100 stop
+    df.loc[31, "l"] = 99.5  # above original 98 stop, below the new 100.2 stop
     df.loc[32, "h"] = 110.0  # must not turn the remainder into a TP2 win
     bt = EventBacktester({"initial_equity": 100_000, "risk_pct": 1.0, "atr_stop_k": 2.0,
                           "tp1_r": 1.5, "tp2_r": 2.5, "slippage_bps": 0})
@@ -276,7 +276,9 @@ def test_post_tp1_stop_in_the_same_candle_is_conservative_and_ambiguous():
     tr = bt.closed[0]
     assert tr.reason == "sl-tp1-ambiguous"
     assert tr.ambiguous is True
-    assert tr.exit == pytest.approx(100.0)
+    # The post-TP1 stop is breakeven + entry fee (entry * 1.002), the same
+    # number the live paper broker ratchets to — not plain breakeven.
+    assert tr.exit == pytest.approx(100.2)
     assert res.ambiguous_exits == 1
 
 
@@ -1942,3 +1944,21 @@ def test_whatif_names_the_kill_switch_instead_of_blaming_sizing():
         main.risk.halted = False
     assert d["ok"] is False
     assert d["blocked_by"] == "halted", d
+
+
+def test_whatif_refuses_an_unknown_side_instead_of_projecting_a_sell():
+    """Anything that was not buy/long used to be silently projected as a sell."""
+    from fastapi.testclient import TestClient
+
+    import main
+
+    d = TestClient(main.app).post(
+        "/api/risk/whatif", json={"symbol": "BTCIRT", "side": "banana"}
+    ).json()
+    assert d["ok"] is False and "side" in d["error"], d
+    # The documented aliases still parse (they may fail later on price, never
+    # on the side).
+    ok = TestClient(main.app).post(
+        "/api/risk/whatif", json={"symbol": "BTCIRT", "side": "long"}
+    ).json()
+    assert "invalid side" not in str(ok.get("error", "")), ok

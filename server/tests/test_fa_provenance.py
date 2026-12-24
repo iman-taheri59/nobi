@@ -155,3 +155,17 @@ def test_unavailable_fear_greed_reports_the_severe_max(isolated_fa):
     assert result.evidence["providers"]["fear_greed"]["severe_max"] == fa_engine.FNG_SEVERE_MAX
     assert result.evidence["fear_greed_decision_use"] == "informational-only"
     assert "extreme-fear" not in result.vetoes
+
+
+def test_depth_adjustment_is_penalty_only_and_says_so(isolated_fa):
+    """Audit 2026-11-02 F4: depth above 50 must not be able to raise the
+    score, and the evidence must name the policy instead of hiding it in a
+    `min()` that reads like a symmetric adjustment."""
+    eng, _ = isolated_fa
+    baseline = run(eng.score("BTC", nobil_depth_score=50))
+    deep = run(eng.score("BTC", nobil_depth_score=80))
+    thin = run(eng.score("BTC", nobil_depth_score=30))
+    assert deep.score == baseline.score          # no reward for depth
+    assert thin.score < baseline.score           # penalty below 50
+    for result in (baseline, deep, thin):
+        assert result.evidence["score_basis"]["depth_adjustment"] == "penalty-only"

@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import journal
+import queue_policy
 
 ENGINE_VERSION = "1.8.0"
 
@@ -57,9 +58,13 @@ _GROUPS = {
     "market-closed": "market",
     "premium": "market",
     "ok": "pass",
+    # Signal-quality reasons are produced in `complete()` from the snapshot
+    # itself (composite floor, FA veto cap, regime would-block): the market
+    # gate block cannot see them. `liquidity-low` was removed as dead — there
+    # is no signal-quality liquidity threshold anywhere, and book liquidity is
+    # already judged by the market gates (`book-thin`, `spread`).
     "score-low": "signal-quality",
     "fa-veto": "signal-quality",
-    "liquidity-low": "signal-quality",
     "regime-block": "signal-quality",
     "risk-cap": "risk",
     "heat-cap": "risk",
@@ -152,6 +157,21 @@ def complete(
             verdict = verdicts.get(symbol) or {"code": "no-data", "codes": ["no-data"]}
             code = str(verdict.get("code") or "ok")
             codes = [str(c) for c in (verdict.get("codes") or [code])]
+            # Reasons the market gate block cannot see, read off the snapshot
+            # the scan actually produced: the admission floor (queue_policy),
+            # the FA veto cap and the regime gate. Without this the taxonomy
+            # in _GROUPS advertised codes nothing ever wrote.
+            raw_comp = snap.get("composite")
+            try:
+                comp = float(raw_comp) if raw_comp is not None else None
+            except (TypeError, ValueError):
+                comp = None
+            if comp is not None and math.isfinite(comp) and comp < queue_policy.MIN_COMPOSITE:
+                codes.append("score-low")
+            if "veto_cap" in snap:
+                codes.append("fa-veto")
+            if (snap.get("regime_gate") or {}).get("would_block"):
+                codes.append("regime-block")
             signal_id = None
             row = conn.execute(
                 "SELECT id FROM signal_log WHERE scan_cycle_id=? AND symbol=?", (cycle_id, symbol)

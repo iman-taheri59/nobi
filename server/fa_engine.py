@@ -566,7 +566,14 @@ class FAEngine:
             # Unknown is not neutral evidence. Reweight only measured components
             # and publish exactly which ones survived.
             score = sum(self.WEIGHTS[name] * components[name] for name in available) / weight_total
-            score = min(score, score + (nobil_depth_score - 50) * 0.2)
+            # Penalty-only by design (external audit 2026-11-02, F4): depth
+            # above 50 can never raise the score, only below-50 depth can
+            # lower it. On the scan path `nobil_depth_score` is liquidity_score
+            # = 50 + 4*log10(volume+1) >= 50, so this is a no-op there; it only
+            # bites callers that pass a genuinely thin book. A symmetric bonus
+            # remains an open product decision — it would move every live FA
+            # score upward, so it is not slipped in behind a refactor.
+            score += min(0.0, (nobil_depth_score - 50) * 0.2)
         else:
             score = 50.0
         score = max(0, min(100, round(score, 1)))
@@ -575,6 +582,7 @@ class FAEngine:
             "weight_total": round(weight_total, 4),
             "renormalized": weight_total < 1.0,
             "nobitex_depth_score": nobil_depth_score,
+            "depth_adjustment": "penalty-only",
         }
 
         # ADR-0025: three states, not two. A symbol no provider is mapped for used
