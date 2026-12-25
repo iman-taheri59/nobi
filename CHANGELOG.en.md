@@ -2,6 +2,13 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **Deployment status documentation:** after the successful `v3.2.1` deploy, the
+  "last deployed version" in the READMEs and release guide is updated from
+  `3.1.0` to `3.2.1`. This is documentation only; it does not cut a new version,
+  tag, or Release.
+
 ## 3.2.1
 
 - **Deploys with zero server acts (design C):** `deploy.yml` no longer needs a
