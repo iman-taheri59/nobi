@@ -724,9 +724,15 @@ def test_the_deploy_workflow_does_not_hand_new_flags_to_an_old_script():
     assert 'grep -q -- "--$arm)"' in wf, "the `case` arm is detected, not the word"
     assert "CAP_KEEP=yes" in wf and "CAP_REF=yes" in wf and "CAP_UNIT=yes" in wf
     # and passed to the box as arguments, because `env:` does not cross ssh and a
-    # backslash inside `$(...)` is a literal backslash (three answers, one arg)
-    assert "ssh prod \"bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP\"" in wf
+    # backslash inside `$(...)` is a literal backslash (the answers, one arg).
+    # $5/$6 ride the same channel: the sudoers pin answer and the commit this
+    # run validated (design C's guarded path compares them on the box).
+    assert "ssh prod \"bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP $PIN $TAG_SHA\"" in wf
     assert 'cap_keep="$4"' in wf
+    assert 'cap_pin="${5:-yes}"; want="${6:-}"' in wf
+    # the runner asks the box what sudo admits, instead of assuming a pin
+    assert 'SUDO_LIST="$(ssh prod "sudo -n -l" 2>/dev/null || true)"' in wf
+    assert 'case "$SUDO_LIST" in *"--ref $TAG"*) PIN=yes ;; esac' in wf
     # the command line only ever grows from that answer
     assert 'flags="--yes --backup --verify"' in wf
     assert 'flags="--check"' in wf

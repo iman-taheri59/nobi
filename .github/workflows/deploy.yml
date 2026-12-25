@@ -88,6 +88,7 @@ jobs:
         # exactly where the update would — before touching anything.
         env:
           TAG: ${{ inputs.tag }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
         run: |
           # `env:` sets TAG for this *runner* step; ssh starts a fresh environment
           # on the box, so the value travels as text — expanded here, quoted for
@@ -111,10 +112,17 @@ jobs:
           # is a root install path, which is exactly what 17 Nov's
           # "sudo: a password is required" refused. So the probe below reads
           # the SYSTEM script, and the flags sent are the ones that script
-          # accepts. If the system script is too old to know --ref, the run
-          # installs origin/main and the post-deploy commit check fails the
-          # run — by design, loudly, instead of silently installing a commit
-          # nobody validated.
+          # accepts. Whether `--ref $TAG` may ride the root command line is
+          # asked of the box itself (`sudo -n -l`): the exact-tag pins ship
+          # inside the very release being deployed, so the first deploy of any
+          # new tag can never have its own pin, and installing one per release
+          # is the server act this workflow no longer needs. Pin present → the
+          # run is precise and the script resolves the tag. Pin absent → the
+          # guarded path in the remote body proves the box's origin/main IS
+          # this tag (via the script's own --check, which fetches and prints
+          # what is incoming) before anything without --ref is installed, and
+          # refuses if it cannot prove it. The post-deploy commit check stays
+          # as the backstop either way.
           BOX_SCRIPT=/opt/nobi/scripts/update_arvan.sh
           caps="$(ssh prod "bash -s -- $BOX_SCRIPT" <<'PROBE'
           set -eu
@@ -148,9 +156,17 @@ jobs:
           CAPS
           echo "script under test: $BOX_SCRIPT"
           echo "flags it accepts: ref=$CAP_REF accept-unit-change=$CAP_UNIT keep-local-edits=$CAP_KEEP"
-          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP" <<'REMOTE'
+          # Pin probe: does sudo on the box admit `--ref <this tag>`? A `sudo -n
+          # -l` that fails (no passwordless listing, sudo-rs quirk) reads as NO
+          # pin — the guarded path is the safe default, never the precise one.
+          PIN=no
+          SUDO_LIST="$(ssh prod "sudo -n -l" 2>/dev/null || true)"
+          case "$SUDO_LIST" in *"--ref $TAG"*) PIN=yes ;; esac
+          echo "sudoers pin for $TAG on the box: $PIN"
+          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP $PIN $TAG_SHA" <<'REMOTE'
           set -eu
           tag="$1"; cap_ref="$2"; cap_unit="$3"; cap_keep="$4"
+          cap_pin="${5:-yes}"; want="${6:-}"
           script=/opt/nobi/scripts/update_arvan.sh
           flags="--check"
           # No flag reaches the command line that the parser did not admit to.
@@ -160,10 +176,14 @@ jobs:
           else
             echo "::warning::the script has no --keep-local-edits; a dirty checkout will stop this run"
           fi
-          if [ "$cap_ref" = yes ]; then
+          precise=no
+          if [ "$cap_ref" = yes ] && [ "$cap_pin" = yes ]; then
+            precise=yes
             flags="$flags --ref $tag"
+          elif [ "$cap_ref" != yes ]; then
+            echo "::warning::the script has no --ref; proving origin/main is $tag before this run continues"
           else
-            echo "::warning::the script has no --ref; this run installs origin/main and the commit check has to catch it"
+            echo "::warning::no sudoers pin for $tag on this box; guarded path — proving origin/main is $tag first"
           fi
           if [ "$cap_unit" = yes ]; then
             flags="$flags --accept-unit-change"
@@ -171,10 +191,27 @@ jobs:
             echo "::warning::the script has no --accept-unit-change; a unit change will not be installed"
           fi
           echo "running: $(basename "$script") $flags"
-          # As root, via the one sudoers rule that covers this script — the
-          # rule pins the command path and the leading flags, so the
-          # destructive reset/force paths are not reachable from here.
-          sudo -n "$script" $flags
+          if [ "$precise" = yes ]; then
+            # As root, via the one sudoers rule that covers this script — the
+            # rule pins the command path and the leading flags, so the
+            # destructive reset/force paths are not reachable from here.
+            sudo -n "$script" $flags
+            exit 0
+          fi
+          # Guarded path: nothing here carries --ref, so this installs
+          # origin/main. --check fetches and prints what is incoming; a dry
+          # run that cannot prove that incoming IS this tag must refuse rather
+          # than green-light a checkout nobody validated.
+          out="$(sudo -n "$script" $flags 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }
+          printf '%s\n' "$out"
+          target="$(printf '%s\n' "$out" | sed -n \
+            -e 's/.*incoming: [0-9a-f]* -> \([0-9a-f]*\).*/\1/p' \
+            -e 's/.*is at origin\/[A-Za-z0-9_.-]* (\([0-9a-f]*\)).*/\1/p' | sed -n '1p')"
+          if [ -z "$target" ] || [ -z "$want" ] || [ "${want:0:7}" != "$target" ]; then
+            echo "::error::cannot prove origin/main on the box is $tag (box says: ${target:-nothing}, this run validated: ${want:-nothing}); nothing is installed"
+            exit 1
+          fi
+          echo "guard passed: origin/main is $target — that is $tag"
           REMOTE
 
       - name: Update
@@ -182,6 +219,7 @@ jobs:
         # A push never deploys; this step is the one a human approved.
         env:
           TAG: ${{ inputs.tag }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
         run: |
           # `env:` sets TAG for this *runner* step; ssh starts a fresh environment
           # on the box, so the value travels as text — expanded here, quoted for
@@ -205,10 +243,17 @@ jobs:
           # is a root install path, which is exactly what 17 Nov's
           # "sudo: a password is required" refused. So the probe below reads
           # the SYSTEM script, and the flags sent are the ones that script
-          # accepts. If the system script is too old to know --ref, the run
-          # installs origin/main and the post-deploy commit check fails the
-          # run — by design, loudly, instead of silently installing a commit
-          # nobody validated.
+          # accepts. Whether `--ref $TAG` may ride the root command line is
+          # asked of the box itself (`sudo -n -l`): the exact-tag pins ship
+          # inside the very release being deployed, so the first deploy of any
+          # new tag can never have its own pin, and installing one per release
+          # is the server act this workflow no longer needs. Pin present → the
+          # run is precise and the script resolves the tag. Pin absent → the
+          # guarded path in the remote body proves the box's origin/main IS
+          # this tag (via the script's own --check, which fetches and prints
+          # what is incoming) before anything without --ref is installed, and
+          # refuses if it cannot prove it. The post-deploy commit check stays
+          # as the backstop either way.
           BOX_SCRIPT=/opt/nobi/scripts/update_arvan.sh
           caps="$(ssh prod "bash -s -- $BOX_SCRIPT" <<'PROBE'
           set -eu
@@ -242,32 +287,68 @@ jobs:
           CAPS
           echo "script under test: $BOX_SCRIPT"
           echo "flags it accepts: ref=$CAP_REF accept-unit-change=$CAP_UNIT keep-local-edits=$CAP_KEEP"
-          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP" <<'REMOTE'
+          # Pin probe: does sudo on the box admit `--ref <this tag>`? A `sudo -n
+          # -l` that fails (no passwordless listing, sudo-rs quirk) reads as NO
+          # pin — the guarded path is the safe default, never the precise one.
+          PIN=no
+          SUDO_LIST="$(ssh prod "sudo -n -l" 2>/dev/null || true)"
+          case "$SUDO_LIST" in *"--ref $TAG"*) PIN=yes ;; esac
+          echo "sudoers pin for $TAG on the box: $PIN"
+          ssh prod "bash -s -- '$TAG' $CAP_REF $CAP_UNIT $CAP_KEEP $PIN $TAG_SHA" <<'REMOTE'
           set -eu
           tag="$1"; cap_ref="$2"; cap_unit="$3"; cap_keep="$4"
+          cap_pin="${5:-yes}"; want="${6:-}"
           script=/opt/nobi/scripts/update_arvan.sh
+          check_flags="--check"
           flags="--yes --backup --verify"
           # No flag reaches the command line that the parser did not admit to.
           # The order is fixed: keep-local-edits, ref, accept-unit-change.
           if [ "$cap_keep" = yes ]; then
+            check_flags="$check_flags --keep-local-edits"
             flags="$flags --keep-local-edits"
           else
             echo "::warning::the script has no --keep-local-edits; a dirty checkout will stop this run"
           fi
-          if [ "$cap_ref" = yes ]; then
+          precise=no
+          if [ "$cap_ref" = yes ] && [ "$cap_pin" = yes ]; then
+            precise=yes
+            check_flags="$check_flags --ref $tag"
             flags="$flags --ref $tag"
+          elif [ "$cap_ref" != yes ]; then
+            echo "::warning::the script has no --ref; proving origin/main is $tag before this run installs"
           else
-            echo "::warning::the script has no --ref; this run installs origin/main and the commit check has to catch it"
+            echo "::warning::no sudoers pin for $tag on this box; guarded path — proving origin/main is $tag first"
           fi
           if [ "$cap_unit" = yes ]; then
+            check_flags="$check_flags --accept-unit-change"
             flags="$flags --accept-unit-change"
           else
             echo "::warning::the script has no --accept-unit-change; a unit change will not be installed"
           fi
+          if [ "$precise" = yes ]; then
+            echo "running: $(basename "$script") $flags"
+            # As root, via the one sudoers rule that covers this script — the
+            # rule pins the command path and the leading flags, so the
+            # destructive reset/force paths are not reachable from here.
+            sudo -n "$script" $flags
+            exit 0
+          fi
+          # Guarded path: the install below carries no --ref, so it installs
+          # origin/main. --check fetches and prints what is incoming; prove
+          # that incoming IS this tag first — a run that cannot tell must
+          # refuse instead of installing a checkout nobody validated.
+          echo "guard: proving origin/main is $tag before install"
+          out="$(sudo -n "$script" $check_flags 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }
+          printf '%s\n' "$out"
+          target="$(printf '%s\n' "$out" | sed -n \
+            -e 's/.*incoming: [0-9a-f]* -> \([0-9a-f]*\).*/\1/p' \
+            -e 's/.*is at origin\/[A-Za-z0-9_.-]* (\([0-9a-f]*\)).*/\1/p' | sed -n '1p')"
+          if [ -z "$target" ] || [ -z "$want" ] || [ "${want:0:7}" != "$target" ]; then
+            echo "::error::cannot prove origin/main on the box is $tag (box says: ${target:-nothing}, this run validated: ${want:-nothing}); nothing is installed"
+            exit 1
+          fi
+          echo "guard passed: origin/main is $target — that is $tag"
           echo "running: $(basename "$script") $flags"
-          # As root, via the one sudoers rule that covers this script — the
-          # rule pins the command path and the leading flags, so the
-          # destructive reset/force paths are not reachable from here.
           sudo -n "$script" $flags
           REMOTE
       - name: Post-deploy proof

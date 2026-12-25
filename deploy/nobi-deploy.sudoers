@@ -13,13 +13,19 @@
 # "wildcards are not allowed in command arguments" (lines 6,7,10,11,14,15,
 # 18,19 in the former file). The rules therefore pin the exact tag
 # production serves. The argv-pinned design is unchanged; only the globs
-# became exact tags — v2.5.8 (below), v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0 and v3.2.0.
+# became exact tags — v2.5.8 (below), v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0,
+# v3.2.0 and v3.2.1.
 #
-# Cutting a release? Add the matching "--ref vX.Y.Z" rules (the eight lines
-# with --ref) for the new tag BEFORE pressing "Run workflow", or bump the
-# pinned tag here. A missing rule stops the run loudly
-# ("sudo: a password is required") before anything touches the checkout -
-# never silently.
+# CI no longer NEEDS a pin for the tag it deploys (design C): deploy.yml asks
+# this file what sudo admits (`sudo -n -l`). Pin present -> the run is precise
+# and sends "--ref <tag>" under the matching rule. Pin absent - the normal
+# state for a tag's first deploy, since the pins ship inside the release - the
+# run takes the guarded path: --check proves the box's origin/main IS the tag
+# before anything without --ref is installed, and refuses otherwise. The
+# matching "--ref vX.Y.Z" rules (the eight lines with --ref) are still added
+# every release: they keep the precise path available and cover manual root
+# runs on the box. A missing rule for a *pinned* shape still stops the run
+# loudly - never silently.
 #
 # The script itself must be the SYSTEM path. A copy staged by the deploy account
 # is deliberately NOT covered: a rule that let `deploy` stage and then root-run a
@@ -31,7 +37,7 @@
 #   sudo visudo -cf /etc/sudoers.d/nobi-deploy
 # (the release's update script never installs this file; it is an OS admin act,
 # like nobi-status.sudoers and the helper units.)
-# The exact `--ref` pins are cumulative per release: v2.5.8, v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0 and v3.2.0 below.
+# The exact `--ref` pins are cumulative per release: v2.5.8, v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0, v3.2.0 and v3.2.1 below.
 # A deploy never removes old pins; the box owner re-installs this file per release.
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits
@@ -109,3 +115,13 @@ deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --v
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.2.0
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.2.0 --accept-unit-change
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.2.0 --accept-unit-change
+
+# v3.2.1: same eight argv shapes, exact tag (sudo-rs: no argument globs).
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.2.1
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.2.1
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.2.1 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.2.1 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.2.1
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.2.1
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.2.1 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.2.1 --accept-unit-change
