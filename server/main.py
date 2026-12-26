@@ -5470,17 +5470,20 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             refuse(str(current.get("error") or "queue-context-invalid"))
             continue
         scan_age = current.get("scan_age_s")
-        finite_age = isinstance(scan_age, (int, float)) and math.isfinite(scan_age)
+        if isinstance(scan_age, (int, float)) and math.isfinite(scan_age):
+            scan_age_value = float(scan_age)
+        else:
+            scan_age_value = None
         if current.get("stale"):
             # Missing/future clocks are stale too; never let a missing age fall
             # through to sizing or the order path.
             reason = str(current.get("stale_reason") or "scan-too-old")
-            refuse(reason, scan_age_s=round(float(scan_age), 1) if finite_age else None)
+            refuse(reason, scan_age_s=round(scan_age_value, 1) if scan_age_value is not None else None)
             continue
-        if not finite_age or scan_age < 0 or scan_age > MAX_SCAN_AGE_CEILING_S:
+        if scan_age_value is None or scan_age_value < 0 or scan_age_value > MAX_SCAN_AGE_CEILING_S:
             refuse(
                 "scan-too-old",
-                scan_age_s=round(float(scan_age), 1) if finite_age else None,
+                scan_age_s=round(scan_age_value, 1) if scan_age_value is not None else None,
             )
             continue
         if now - _AUTO_APPROVE_LAST.get(sym, 0.0) < AUTO_APPROVE_COOLDOWN_S:

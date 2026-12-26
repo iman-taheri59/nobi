@@ -1421,7 +1421,7 @@
   NBX.Backtest = {
     runWindow(candles, symbol, tf, cfg) {
       const initEq = +(cfg.initial_equity || cfg.equity || 50000);
-      let equity = initEq;
+      let equity;
       let cash = initEq;
       const baseRiskPct = +(cfg.risk_pct || 0.75);
       const stopK = +(cfg.atr_stop_k || 2.0);
@@ -1455,9 +1455,8 @@
       const riskEvents = [];
       let triggerHalted = false;
       const triggerReasons = new Set();
-      let triggerDay = null, triggerWeek = null;
       let triggerDaily = 0, triggerWeekly = 0, triggerConsecutive = 0;
-      let triggerUnrealized = 0, tradeSeq = 0, lastRiskEvidence = {};
+      let tradeSeq = 0, lastRiskEvidence = {};
 
       const positionUnrealized = (tr, mark) => {
         if (!(tr.qty > 0) || !(tr.entry > 0) || !(mark > 0)) return null;
@@ -1500,10 +1499,8 @@
         triggerHalted = riskEngine.halted;
         triggerReasons.clear();
         for (const reason of riskEngine.trigger_reasons) triggerReasons.add(reason);
-        triggerDay = date.toISOString().slice(0, 10);
-        triggerWeek = `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`;
         triggerDaily = dailyPct; triggerWeekly = weeklyPct;
-        triggerConsecutive = streak; triggerUnrealized = riskUPnl;
+        triggerConsecutive = streak;
         lastRiskEvidence = {
           realized_daily_pnl_usd: dailyRaw, realized_weekly_pnl_usd: weeklyRaw,
           unrealized_pnl_usd: rawUPnl, risk_unrealized_pnl_usd: riskUPnl,
