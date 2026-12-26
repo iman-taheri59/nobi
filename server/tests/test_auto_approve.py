@@ -139,6 +139,52 @@ def wired(monkeypatch):
     return types.SimpleNamespace(main=main, store=store, calls=calls, audits=audits)
 
 
+@pytest.fixture()
+def refresh_wired(wired, monkeypatch):
+    """A real queue context with a stale scan but a still-valid closed bar."""
+    main = wired.main
+    step = main.queue_policy.TF_SECONDS["15m"]
+    base = 1_700_000_000 - (1_700_000_000 % step)
+    clock = [base + 1000]
+    pool = main._cached["signals_by_tf"]["15m"]
+    cache = {
+        "signals_by_tf": {"15m": pool},
+        "signals_ts": {"15m": clock[0] - 400},
+        "signals_bars": {"15m": dict.fromkeys(pool, base)},
+    }
+    monkeypatch.setattr(main, "_cached", cache)
+    monkeypatch.setattr(main.time, "time", lambda: clock[0])
+    monkeypatch.setattr(main, "_AUTO_APPROVE_REFRESH_INFLIGHT", {})
+    monkeypatch.setattr(main, "_AUTO_APPROVE_REFRESH_ATTEMPTED", {})
+    monkeypatch.setattr(main, "AUTO_APPROVE_REFRESH_RETRY_S", 60.0)
+    for name, value in (("halted", False), ("trigger_reasons", []), ("manual_halt", False)):
+        monkeypatch.setattr(main.risk, name, value, raising=False)
+
+    def queue_context(symbol, tf, side="buy"):
+        snap = (cache["signals_by_tf"].get(tf) or {}).get(symbol)
+        bar = (cache["signals_bars"].get(tf) or {}).get(symbol)
+        scanned_at = cache["signals_ts"].get(tf)
+        return main.queue_policy.describe(
+            symbol, tf, snap, bar, scanned_at=scanned_at,
+            max_scan_age=main.QUEUE_SCAN_MAX_AGE_S, now=clock[0],
+        )
+
+    monkeypatch.setattr(main, "_queue_context", queue_context)
+    refresh_calls = []
+
+    async def fake_rescan(tf):
+        refresh_calls.append(tf)
+        cache["signals_ts"][tf] = clock[0]
+
+    monkeypatch.setattr(main, "rescan", fake_rescan)
+    wired.store.set_default("paper", now=clock[0])
+    return types.SimpleNamespace(
+        main=main, store=wired.store, calls=wired.calls, audits=wired.audits,
+        clock=clock, bar=base, cache=cache, refresh_calls=refresh_calls,
+        monkeypatch=monkeypatch,
+    )
+
+
 def test_with_the_switch_off_nothing_is_placed(wired):
     out = asyncio.run(wired.main.auto_approve_tick("15m"))
     assert out["armed"] is False
@@ -233,3 +279,112 @@ def test_an_operator_refusal_from_the_order_path_is_reported(wired):
     wired.main._paper_order_impl = declined
     out = asyncio.run(wired.main.auto_approve_tick("15m"))
     assert {r["reason"] for r in out["refused"]} == {"exec-concurrency-cap"}
+
+
+def test_stale_valid_scan_is_refreshed_before_auto_approval(refresh_wired):
+    w = refresh_wired
+    out = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert out["scan_refresh"] == "refreshed"
+    assert w.refresh_calls == ["15m"]
+    assert out["placed"] == 2, out
+    assert len(w.calls) == 2
+
+
+def test_expired_bar_is_not_refreshed_or_approved(refresh_wired):
+    w = refresh_wired
+    w.clock[0] = w.bar + w.main.queue_policy.TF_SECONDS["15m"] * 2
+    out = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert out["scan_refresh"] == "not-needed"
+    assert w.refresh_calls == []
+    assert out["placed"] == 0
+    assert {r["reason"] for r in out["refused"]} == {"queue-signal-expired"}
+    assert w.calls == []
+
+
+def test_refresh_cannot_extend_an_expired_bar(refresh_wired):
+    w = refresh_wired
+
+    async def advancing_rescan(tf):
+        w.refresh_calls.append(tf)
+        w.clock[0] = w.bar + w.main.queue_policy.TF_SECONDS["15m"] * 2
+        w.cache["signals_ts"]["15m"] = w.clock[0]
+
+    w.monkeypatch.setattr(w.main, "rescan", advancing_rescan)
+    out = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert w.refresh_calls == ["15m"]
+    assert out["placed"] == 0
+    assert {r["reason"] for r in out["refused"]} == {"queue-signal-expired"}
+    assert w.calls == []
+
+
+def test_risk_halt_skips_refresh_and_fx_io(refresh_wired):
+    w = refresh_wired
+    # Keep the scan fresh so the risk gate, rather than scan freshness, is the
+    # refusal under test.  A halted account must not even fetch an FX rate.
+    w.cache["signals_ts"]["15m"] = w.clock[0] - 30
+    w.main.risk.halted = True
+    w.main.risk.trigger_reasons = ["consecutive-stop-halt"]
+
+    async def forbidden_fx(_symbol):
+        raise AssertionError("FX I/O reached after the kill switch armed")
+
+    w.monkeypatch.setattr(w.main, "_fx", forbidden_fx)
+    out = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert out["scan_refresh"] == "risk-halted"
+    assert w.refresh_calls == []
+    assert out["placed"] == 0
+    assert {r["reason"] for r in out["refused"]} == {
+        "kill-switch-armed,consecutive-stop-halt"
+    }
+    assert w.calls == []
+
+
+def test_failed_refresh_is_fail_closed_and_throttled(refresh_wired):
+    w = refresh_wired
+    attempts = []
+
+    async def failed_rescan(tf):
+        attempts.append(tf)
+        raise RuntimeError("offline upstream failure")
+
+    w.monkeypatch.setattr(w.main, "rescan", failed_rescan)
+    first = asyncio.run(w.main.auto_approve_tick("15m"))
+    second = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert first["scan_refresh"] == "failed"
+    assert second["scan_refresh"] == "throttled"
+    assert attempts == ["15m"]
+    assert first["placed"] == second["placed"] == 0
+    assert {r["reason"] for r in first["refused"]} == {"scan-too-old"}
+    assert {r["reason"] for r in second["refused"]} == {"scan-too-old"}
+    assert w.calls == []
+
+
+def test_concurrent_refresh_callers_share_one_scan(refresh_wired):
+    w = refresh_wired
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_rescan(tf):
+            w.refresh_calls.append(tf)
+            started.set()
+            await release.wait()
+            w.cache["signals_ts"]["15m"] = w.clock[0]
+
+        w.monkeypatch.setattr(w.main, "rescan", slow_rescan)
+        candidates = [w.cache["signals_by_tf"]["15m"]["BTCIRT"]]
+        first = asyncio.create_task(
+            w.main._refresh_auto_approve_signals("15m", candidates, w.clock[0])
+        )
+        await started.wait()
+        second = asyncio.create_task(
+            w.main._refresh_auto_approve_signals("15m", candidates, w.clock[0])
+        )
+        await asyncio.sleep(0)
+        release.set()
+        statuses = await asyncio.gather(first, second)
+        assert sorted(statuses) == ["coalesced", "refreshed"]
+
+    asyncio.run(scenario())
+    assert w.refresh_calls == ["15m"]

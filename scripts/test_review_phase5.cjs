@@ -29,6 +29,10 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
    if(scenario==='success'){eq(r.ok,true);eq(r.halted,arm);eq(r.audit_id,17);}
    else{eq(r.ok,false);eq(r.halted,null,'no invented final control state');if(['401','403'].includes(scenario)){eq(r.auth_error,true);eq(r.outcome_unknown,undefined);}else if(scenario==='explicit-decline')eq(r.outcome_unknown,undefined);else eq(r.outcome_unknown,true);}
   }
+  let resumeBody=null;
+  w.fetch=async(url,init)=>{resumeBody=JSON.parse(init.body);return {ok:true,status:200,json:async()=>({halted:false,audit_id:17,telegram:{sent:false}})};};
+  const reviewedResume=await rawResume({review_note:'owner reviewed',restore_risk_tier:true});
+  eq(reviewedResume.ok,true);eq(resumeBody.review_note,'owner reviewed');eq(resumeBody.restore_risk_tier,true);
   requests=0;eq((await rawHalt(true)).error,'flatten-unsupported');eq(requests,0,'unsupported flatten never reaches network');
   api.standaloneMobile=true;const positions=JSON.stringify(w.NBX.Paper.positions);eq((await rawHalt()).standalone,true);eq(w.NBX.Paper.halted,true);eq((await rawResume()).halted,false);eq(JSON.stringify(w.NBX.Paper.positions),positions,'local halt does not flatten');api.standaloneMobile=false;
   w.fetch=()=>{throw Error('Raw fetch fallback forbidden');};
@@ -40,7 +44,7 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
   d.getElementById('flattenChk').checked=true;const pending=w.confirmPanic();eq(argumentsCount,0,'checkbox cannot enable unsupported flatten');eq(sent,1);eq(w.eval('halted'),false);eq(control().known,false);eq(d.getElementById('paperControlNote').dataset.state,'pending');ok(d.getElementById('holdBtnEl').disabled);ok(d.getElementById('panicOpen').disabled);
   await w.confirmPanic();await w.submitPaperControl(false);eq(sent,1,'single-flight across halt and resume');
   w.paintPaperControl(true,'server',w.paperControlEpoch);eq(control().known,false,'poll cannot pre-confirm in-flight command');
-  sending.resolve({ok:true,halted:true,audit_id:17,telegram:{sent:false}});await pending;eq(control().known,true);eq(w.eval('halted'),true);eq(d.getElementById('resumeBtn').classList.contains('hidden'),false);eq(d.getElementById('panicOpen').disabled,false);
+  sending.resolve({ok:true,halted:true,audit_id:17,telegram:{sent:false}});await pending;eq(control().known,true);eq(w.eval('halted'),true);eq(d.getElementById('resumeBtn').classList.contains('hidden'),false);eq(d.getElementById('resumeFields').classList.contains('hidden'),false);eq(d.getElementById('panicOpen').disabled,false);
   ok(!d.getElementById('toasts').textContent.includes(lang==='fa'?'پوزیشن‌ها فلت شدند':'positions flattened'));ok(d.getElementById('toasts').textContent.includes(lang==='fa'?'تأیید نشد':'unconfirmed'));
   // Keyboard hold is cancellable; repeated keydown/short holds cannot send.
   resetControl(false);let frames=0;const originalRAF=w.requestAnimationFrame,originalCancel=w.cancelAnimationFrame;w.requestAnimationFrame=()=>++frames;w.cancelAnimationFrame=()=>{};
@@ -58,7 +62,12 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
   api.postHalt=async()=>({ok:false,auth_error:true});await w.confirmPanic();eq(control().known,null);eq(control().uncertain,false);
   api.postHalt=async()=>{throw Error('lost response');};await w.confirmPanic();eq(control().uncertain,true);
   // Local book remains explicitly separate; it is not a server control result.
-  resetControl();api.standaloneMobile=true;api.postHalt=rawHalt;await w.confirmPanic();eq(control().source,'browser-local');ok(d.getElementById('paperControlNote').textContent.includes(lang==='fa'?'فقط دفتر مرورگر':'browser-local'));api.standaloneMobile=false;
+  resetControl();api.standaloneMobile=true;api.postHalt=rawHalt;await w.confirmPanic();eq(control().source,'browser-local');eq(d.getElementById('resumeFields').classList.contains('hidden'),true,'server-only review form stays hidden for browser-local paper');ok(d.getElementById('paperControlNote').textContent.includes(lang==='fa'?'فقط دفتر مرورگر':'browser-local'));
+  // A local weekly latch is a reviewed-resume case, not a server-form illusion.
+  w.eval("NBX.Paper.risk.weekly_halt=true;NBX.Paper.risk.halted=true;NBX.Paper.halted=true;paperControl.source='browser-local';paperControl.known=true;halted=true;renderPaperControl();");
+  eq(d.getElementById('resumeFields').classList.contains('hidden'),false,'local weekly halt exposes its review note');
+  d.getElementById('resumeReviewNote').value='';api.postResume=rawResume;await w.submitPaperControl(false);eq(control().known,true,'missing local review note cannot clear the latch');ok(d.getElementById('toasts').textContent.includes(lang==='fa'?'یادداشت بازبینی':'Review note required'));
+  d.getElementById('resumeReviewNote').value='owner reviewed local weekly halt';await w.submitPaperControl(false);eq(control().known,false,'reviewed local weekly resume clears the latch');eq(w.eval('NBX.Paper.risk.review_note'),'owner reviewed local weekly halt');eq(d.getElementById('resumeFields').classList.contains('hidden'),true,'ordinary local resume hides server review fields');api.standaloneMobile=false;
   // A server plan, not hard-coded ATR x equity/fallback FX, owns the size.
   d.getElementById('page-risk').classList.remove('hidden');
   const plan={symbol:'BTCIRT',side:'buy',quote:'IRT',action:'open',entry:100,stop:99,size_quote:25000,equity_quote:100000,risk_pct:.25,blocked:false,warnings:['single-asset-cap-resized']};let plans=0;

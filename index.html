@@ -1055,6 +1055,11 @@
       </div>
       <div class="glass p-3 text-[11px] leading-6">
         <div id="paperControlNote" role="status" aria-live="polite"></div>
+        <div id="resumeFields" class="hidden mt-2 space-y-2">
+          <label for="resumeReviewNote" class="block text-[10px] text-zinc-400">Review note / یادداشت بازبینی (required for weekly halt / برای توقف هفتگی لازم)</label>
+          <input id="resumeReviewNote" class="auth-input w-full" maxlength="1000" placeholder="Owner review / بازبینی مالک">
+          <label class="flex items-center gap-2 text-[10px] text-zinc-400"><input id="restoreRiskTier" type="checkbox"> Restore risk tier with review / بازگردانی tier با بازبینی</label>
+        </div>
         <div class="text-zinc-500" data-i18n="rk.controlLimit"></div>
         <button id="paperControlRead" type="button" class="mt-2 px-3 py-2 rounded-xl border border-white/10 text-zinc-300" data-i18n="rk.controlRead"></button>
       </div>
@@ -5848,18 +5853,21 @@ function queueExecution(q){
   return {data, fresh};
 }
 function queueExecutionBlocked(q){
-  const {data}=queueExecution(q);
-  return !!data && data.executable===false;
+  const {data,fresh}=queueExecution(q);
+  // A stale executable preview is not an approval capability.  Keep the
+  // server-side recheck, but never let the browser present an old quote as a
+  // live button or a live R:TP2 number.
+  return !!data && (data.executable===false || !fresh);
 }
 function queueExecutionText(q){
   const {data,fresh}=queueExecution(q);
   if(!data) return LANG==='fa'?'پیش‌نمایش اجرایی در دسترس نیست؛ تأیید به کنترل نهایی سرور موکول شد.':'Execution preview unavailable; approval defers to the final server check.';
+  if(!fresh) return LANG==='fa'?'پیش‌نمایش اجرایی کهنه است؛ برای تأیید دوباره باید preview تازه شود.':'Execution preview is stale; refresh it before approval.';
   if(data.executable===false){
     const key='gate.'+(data.blocked_by||'');
     const label=t(key); const reason=label===key?(data.blocked_by||'unknown'):label;
     return (LANG==='fa'?'غیرقابل‌اجرا: ':'Not executable: ')+reason;
   }
-  if(!fresh) return LANG==='fa'?'پیش‌نمایش اجرایی کهنه است؛ هنگام تأیید دوباره بررسی می‌شود.':'Execution preview is stale; it will be rechecked on approval.';
   const rr=Number.isFinite(data.execution_rr)?fmtNum(data.execution_rr,2):'—';
   const min=Number.isFinite(data.min_rr)?fmtNum(data.min_rr,2):'—';
   return (LANG==='fa'?'قابل‌اجرا در پیش‌نمایش · R:TP2 ':'Executable in preview · R:TP2 ')+rr+(LANG==='fa'?' · حداقل ': ' · min ')+min;
@@ -6559,9 +6567,11 @@ function paintQueueRow(q){
     if(p) p.textContent=queueLevelPct(q.entry,v);
   }
   const rr=row.querySelector('[data-qrr]'), values=e||q;
-  const {data:execData}=queueExecution(q);
+  const {data:execData,fresh:execFresh}=queueExecution(q);
   const entry=execData && Number.isFinite(execData.execution_entry) ? execData.execution_entry : q.entry;
-  const ratio=Number.isFinite(values.tp2) && Number.isFinite(values.stop) && entry!==values.stop ? Math.abs((values.tp2-entry)/(entry-values.stop)) : null;
+  // Do not leave a live-looking R:TP2 number beside a stale execution quote.
+  const ratio=execData && !execFresh ? null :
+    (Number.isFinite(values.tp2) && Number.isFinite(values.stop) && entry!==values.stop ? Math.abs((values.tp2-entry)/(entry-values.stop)) : null);
   if(rr){ rr.textContent=ratio==null?'—':fmtNum(ratio,2); rr.className=`font-bold ${execBlocked?'text-red-300':'text-zinc-400'}`; }
 }
 /* --- Editing a queued proposal -------------------------------------------
@@ -6652,6 +6662,14 @@ function resolveQ(id, approve){
   if(queueStale(q)){
     paintQueueRow(q);
     toast(LANG==='fa'?'پلن کهنه است':'Stale plan', queueStaleText(q), 'warn'); return;
+  }
+  const executionState=queueExecution(q);
+  if(executionState.data && (!executionState.fresh || executionState.data.executable===false)){
+    // The button is disabled as well; this guard also covers programmatic
+    // calls and stale previews that were rendered before the TTL elapsed.
+    paintQueueRow(q);
+    toast(LANG==='fa'?'پیش‌نمایش اجرایی کهنه یا نامعتبر است':'Execution preview is stale or refused', queueExecutionText(q), 'warn');
+    return;
   }
   const api = window.NBX && NBX.core && NBX.core.api;
   if (!api || !api.postPaperOrder) {
@@ -8032,6 +8050,18 @@ function renderPaperControl(){
   byId('panicOpen').disabled=locked;holdBtn.disabled=locked;
   const resume=byId('resumeBtn');resume.disabled=locked;resume.classList.toggle('hidden',paperControl.known!==true);
   resume.textContent=LANG==='fa'?'رفع توقف ورود جدید':'Clear new-entry halt';
+  const resumeFields=byId('resumeFields');
+  // Keep the server-only form hidden for an ordinary browser-local manual
+  // halt.  A local weekly halt or reduced tier still needs a real review note;
+  // show the same fields only for that local policy case, and persist the note
+  // in the browser ledger rather than implying a server audit write.
+  const localReviewRequired=paperControl.source==='browser-local' && !!(window.NBX && NBX.Paper &&
+    (NBX.Paper.risk.weekly_halt || NBX.Paper.risk.risk_tier>0));
+  if(resumeFields) resumeFields.classList.toggle('hidden',paperControl.known!==true || (paperControl.source==='browser-local' && !localReviewRequired));
+  const reviewNote=byId('resumeReviewNote');
+  if(reviewNote) reviewNote.disabled=locked;
+  const restoreTier=byId('restoreRiskTier');
+  if(restoreTier) restoreTier.disabled=locked;
   byId('paperControlRead').disabled=paperControl.pending || paperControl.reading;
   const seg=byId('segPaper');
   seg.textContent=paperControl.pending || paperControl.uncertain || paperControl.known===null ? (LANG==='fa'?'Paper · توقف نامشخص':'Paper · halt unknown') : paperControl.known ? t('mode.halted') : t('mode.paper');
@@ -8059,9 +8089,17 @@ async function submitPaperControl(arm){
   if(paperControl.pending || paperControl.uncertain || paperControl.reading) return;
   const api=window.NBX && NBX.core && NBX.core.api,method=arm?'postHalt':'postResume';
   if(!api || !api[method]){paperControl.known=null;halted=null;renderPaperControl();return;}
+  const reviewNote=byId('resumeReviewNote')?.value?.trim() || '';
+  const restoreRiskTier=!!byId('restoreRiskTier')?.checked;
   ++window.paperControlEpoch;paperControl.pending=true;renderPaperControl();let r=null;
-  try{r=await api[method]();}catch(_){}
+  try{r=arm ? await api.postHalt() : await api.postResume({review_note:reviewNote,restore_risk_tier:restoreRiskTier});}catch(_){}
   paperControl.pending=false;
+  if(!arm && r && r.error==='review-note-required'){
+    paperControl.known=true;paperControl.uncertain=false;halted=true;
+    toast(LANG==='fa'?'یادداشت بازبینی لازم است':'Review note required',
+          LANG==='fa'?'برای توقف هفتگی یا بازگردانی tier یادداشت غیرخالی بنویسید.':'Write a non-empty note for a weekly halt or tier restoration.','warn');
+    renderPaperControl();return;
+  }
   if(r && r.ok!==false && !r.error && !r.outcome_unknown && !r.network_error && r.halted===arm){
     paperControl.known=arm;paperControl.source=api.standaloneMobile?'browser-local':'server';halted=arm;
     const auditState=Number.isSafeInteger(r.audit_id) && r.audit_id>0 ? t('t.auditOk') : (LANG==='fa'?'ثبت audit تأیید نشد':'Audit write unconfirmed');
