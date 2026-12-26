@@ -38,7 +38,13 @@ function reset() {
   P.cash = P.start_equity;
   P.equity = P.start_equity;
   P.openHeat = 0;
+  P.dailyPnl = 0;
   P.halted = false;
+  P.risk = new NBX.RiskEngine({ equity: P.start_equity, risk_pct: 0.75 });
+  P.riskEvents.length = 0;
+  P.resumeBaselines = {};
+  P.resumeBaselineAt = 0;
+  P.resumeBaselineMigrated = false;
   P.closedMarkets = new Set();
   NBX.core = { engine: { universe: [] } };
   return P;
@@ -283,7 +289,8 @@ check('post-TP1 stop ambiguity is conservative in the browser engine', () => {
   });
   const t = w.sample_trades[0];
   assert(t.reason === 'sl-tp1-ambiguous', `reason=${t.reason}`);
-  assert(t.exit === 100 && t.ambiguous === true, JSON.stringify(t));
+  // Match the server/live paper ratchet: breakeven plus the entry fee.
+  assert(Math.abs(t.exit - 100.2) < 1e-9 && t.ambiguous === true, JSON.stringify(t));
   assert(w.ambiguous_exits === 1, `ambiguous=${w.ambiguous_exits}`);
   return `${t.reason}, exit=${t.exit}`;
 });

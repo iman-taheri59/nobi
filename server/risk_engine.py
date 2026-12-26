@@ -7,6 +7,7 @@ produces a per-trade risk plan. Same math is used by paper + live brokers.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from itertools import pairwise
 
@@ -32,6 +33,18 @@ class RiskPlan:
 #: publishes it, because the dashboard must not keep its own copy of the number
 #: it warns about.
 MIN_RR = 1.5
+
+# ADR-0008 §2.4 timing and the explicitly approved risk-tier ladder.  The
+# ladder is a multiplier of the configured base risk_pct, not a compounding
+# multiplier of the already-reduced value.  The absolute floor prevents the
+# bottom tier from silently going below the ADR's 0.25% minimum.
+DAILY_HALT_S = 24 * 60 * 60
+CONSECUTIVE_COOLDOWN_S = 48 * 60 * 60
+RISK_TIER_MULTIPLIERS: tuple[float, ...] = (1.0, 0.75, 0.5, 0.25)
+MIN_RISK_PCT = 0.25
+#: Bump when the §2.4 event/resume semantics change so backtest provenance
+#: cannot make an old and a new risk policy look like the same configuration.
+RISK_POLICY_VERSION = "adr0008-2.4-resume-baseline-v1"
 
 #: Take-profit levels as multiples of the stop distance: (tp1, tp2). The last one
 #: is the plan's reward-to-risk ratio. This is the shared default for live,
@@ -279,6 +292,83 @@ class RiskEngine:
         #: positions in place, so `consecutive_sl >= 3` was true again on the
         #: next scan and `resume` re-armed the halt within one cycle.
         self.resumed_at: float = 0.0
+        # §2.4 state is explicit and persistent; a date rollover must not be
+        # able to erase a weekly halt or an operator's manual halt.
+        self.manual_halt: bool = False
+        self.daily_halt_until: float = 0.0
+        self.weekly_halt: bool = False
+        self.weekly_halt_at: float = 0.0
+        self.consecutive_cooldown_until: float = 0.0
+        self.consecutive_floor: float = 0.0
+        self.last_risk_tier_drop_at: float = 0.0
+        self.risk_tier: int = 0
+        self.review_note: str = ""
+        self.reviewed_at: float = 0.0
+        # A repeated read is not a new loss/stop event.  Keep independent
+        # observations: a weekly PnL movement must not re-arm an unchanged daily
+        # loss, and a PnL movement must not re-drop a tier for an unchanged
+        # consecutive-stop streak.  `close_trade` and the broker supply new
+        # observations whenever their respective inputs change.
+        self._last_daily_input: float | None = None
+        self._last_weekly_input: float | None = None
+        self._last_consecutive_input: int | None = None
+
+    @property
+    def risk_tier_multiplier(self) -> float:
+        """Multiplier for the current trading-risk tier (not fee tier)."""
+        index = max(0, min(int(self.risk_tier), len(RISK_TIER_MULTIPLIERS) - 1))
+        return RISK_TIER_MULTIPLIERS[index]
+
+    @property
+    def effective_risk_pct(self) -> float:
+        """Risk budget after the approved tier drop, in percent of equity.
+
+        Never raise a deliberately small configured risk budget to the absolute
+        floor; the floor is a ceiling on reduction, not a reason to increase it.
+        """
+        base = max(0.0, float(self.cfg.risk_pct))
+        floor = min(base, MIN_RISK_PCT)
+        return max(floor, base * self.risk_tier_multiplier)
+
+    def drop_risk_tier(self, now_ts: float | None = None) -> int:
+        """Drop one tier once per consecutive-stop episode and return its index."""
+        now = time.time() if now_ts is None else float(now_ts)
+        if self.risk_tier < len(RISK_TIER_MULTIPLIERS) - 1:
+            self.risk_tier += 1
+            self.last_risk_tier_drop_at = now
+        return self.risk_tier
+
+    def _sync_halt(self, now: float, *, manual: bool = False) -> list[str]:
+        """Synchronize the public latch with the currently active §2.4 reasons.
+
+        ``manual_halt`` is explicit in new code.  The final fallback keeps a
+        legacy state file that only had ``halted=true`` fail closed instead of
+        silently releasing it during migration.
+        """
+        old_reasons = set(self.trigger_reasons)
+        if "weekly-loss-halt" in old_reasons:
+            self.weekly_halt = True
+        legacy_manual = bool(self.halted and not old_reasons)
+        if manual or self.manual_halt or "manual-halt" in old_reasons or legacy_manual:
+            self.manual_halt = True
+        reasons: list[str] = []
+        if self.manual_halt:
+            reasons.append("manual-halt")
+        if self.daily_halt_until > now:
+            reasons.append("daily-loss-halt")
+        if self.weekly_halt:
+            reasons.append("weekly-loss-halt")
+        if self.consecutive_cooldown_until > now:
+            reasons.append("consecutive-stop-halt")
+        # Unknown legacy reasons are not permission to silently release a halt.
+        # Keep them visible and fail-closed until an explicit resume; known
+        # timed reasons above are still allowed to expire normally.
+        known = {"manual-halt", "daily-loss-halt", "weekly-loss-halt",
+                 "consecutive-stop-halt"}
+        reasons.extend(sorted(str(r) for r in old_reasons if str(r) not in known))
+        self.trigger_reasons = sorted(set(reasons))
+        self.halted = bool(reasons)
+        return reasons
 
     def _tp(self, entry: float, stop: float, side: str,
             rr_levels: tuple[float, ...] | None = None) -> tuple[float, float]:
@@ -302,13 +392,27 @@ class RiskEngine:
         between.
         """
         warnings: list[str] = []
+        # Preserve the original direct-engine contract: setting ``halted`` by
+        # hand is a fail-closed signal even before a reason has been attached.
+        # Do not run the legacy-reason migration on that transient flag; doing
+        # so would turn a test/operator's temporary flag into a persistent
+        # manual latch after the flag is cleared.
+        if self.halted and not self.trigger_reasons:
+            return RiskPlan(symbol, "blocked", entry, entry, entry, entry, 0.0, 0.0, 0.0,
+                            ["kill-switch-armed"], True)
+        # Evaluate the same timed latch used by the paper broker.  In
+        # particular, an expired daily/cooldown latch must not remain armed
+        # merely because ``halted`` was true on the previous scan.
+        self.triggers(self.daily_pnl, self.weekly_pnl, self.consecutive_sl,
+                      now_ts=time.time())
         if self.halted:
             warnings = ["kill-switch-armed", *self.trigger_reasons]
             return RiskPlan(symbol, "blocked", entry, entry, entry, entry, 0.0, 0.0, 0.0, warnings, True)
 
         equity = float(equity_quote) if equity_quote and equity_quote > 0 else self.cfg.equity
-        # volatility-based size: risk / (2*ATR)
-        risk_amt = equity * self.cfg.risk_pct / 100
+        # volatility-based size: risk / (2*ATR), using the effective tier budget
+        configured_rp = self.effective_risk_pct
+        risk_amt = equity * configured_rp / 100
         stop_dist = self.cfg.risk_k_multiplier * atr
         if stop_dist <= 0 or entry <= 0:
             return RiskPlan(symbol, "blocked", entry, entry, entry, entry, 0.0, 0.0, 0.0, ["bad-atr"], True)
@@ -319,21 +423,14 @@ class RiskEngine:
         size_quote = float(f"{size_quote:.2f}")
         nominal_pct = size_quote / max(equity, 1e-9) * 100
 
-        rp = self.cfg.risk_pct
+        rp = configured_rp
         # Hard ceiling on per-trade risk. It existed in the config but nothing
         # read it, so a mis-set risk_pct could silently exceed the mandate.
         if rp > self.cfg.max_risk_pct:
             warnings.append("risk-pct-clamped")
             rp = self.cfg.max_risk_pct
-            if risk_amt > 0 and self.cfg.risk_pct:
-                size_quote *= rp / self.cfg.risk_pct
-        # A warning alone lets the next order through. Keep direct RiskEngine
-        # callers fail-closed even when they do not use PaperBroker's refresh.
-        if self.daily_pnl <= -self.cfg.daily_loss_pct:
-            self.halted = True
-            self.trigger_reasons = sorted(set(self.trigger_reasons) | {"daily-loss-halt"})
-            return RiskPlan(symbol, "blocked", entry, entry, entry, entry, 0.0, 0.0, 0.0,
-                            ["daily-loss-halt"], True)
+            if risk_amt > 0 and configured_rp:
+                size_quote *= rp / configured_rp
         if self.open_heat + rp > self.cfg.max_heat_pct:
             warnings.append("heat-cap-exceeded")
             previous_rp = rp
@@ -394,27 +491,133 @@ class RiskEngine:
         self.consecutive_sl = self.consecutive_sl + 1 if pnl_pct < 0 else 0
         self.triggers(self.daily_pnl, self.weekly_pnl, self.consecutive_sl)
 
-    def triggers(self, portfolio_pnl_today: float, weekly: float, consecutive_sl: int) -> list[str]:
-        """Latch the documented kill switch and retain the evidence for it.
+    def triggers(self, portfolio_pnl_today: float, weekly: float, consecutive_sl: int,
+                 now_ts: float | None = None) -> list[str]:
+        """Apply ADR-0008 §2.4 and return reasons met by this evaluation.
 
-        Resetting a latched halt is deliberately an operator action, not a date
-        rollover hidden in a scan. Exits remain possible; new orders read the
-        same ``halted`` flag in the shared preflight.
+        Daily loss freezes entries for 24 hours from the first trigger.  Weekly
+        loss is a manual-review latch.  Three consecutive stop-outs start a
+        48-hour cooldown and drop one approved risk tier; the tier itself does
+        not recover when the cooldown expires.  Exits remain possible, while
+        new orders read the same ``halted`` flag in the shared preflight.
         """
-        self.daily_pnl = float(portfolio_pnl_today)
-        self.weekly_pnl = float(weekly)
-        self.consecutive_sl = int(consecutive_sl)
-        reasons = []
-        if portfolio_pnl_today <= -self.cfg.daily_loss_pct:
+        now = time.time() if now_ts is None else float(now_ts)
+        old_reasons = set(self.trigger_reasons)
+        daily_value = float(portfolio_pnl_today)
+        weekly_value = float(weekly)
+        consecutive_value = int(consecutive_sl)
+        first_observation = (
+            self._last_daily_input is None
+            and self._last_weekly_input is None
+            and self._last_consecutive_input is None
+        )
+        daily_changed = self._last_daily_input != daily_value
+        weekly_changed = self._last_weekly_input != weekly_value
+        consecutive_changed = self._last_consecutive_input != consecutive_value
+        # A state restore can contain an already-expired timer but no in-memory
+        # observations.  Suppress only the dimension that already has a latch
+        # or timer; a genuinely new value in another dimension remains eligible.
+        if first_observation:
+            if self.daily_halt_until or "daily-loss-halt" in old_reasons:
+                daily_changed = False
+            if self.weekly_halt or "weekly-loss-halt" in old_reasons:
+                weekly_changed = False
+            if self.consecutive_cooldown_until or "consecutive-stop-halt" in old_reasons:
+                consecutive_changed = False
+        self._last_daily_input = daily_value
+        self._last_weekly_input = weekly_value
+        self._last_consecutive_input = consecutive_value
+        # Migrate a legacy latch only when its timestamp is absent.  Once a
+        # timestamp exists, an expired window must be allowed to expire.
+        if "daily-loss-halt" in old_reasons and self.daily_halt_until == 0:
+            self.daily_halt_until = now + DAILY_HALT_S
+        if "weekly-loss-halt" in old_reasons:
+            self.weekly_halt = True
+            if self.weekly_halt_at == 0:
+                self.weekly_halt_at = now
+        if "consecutive-stop-halt" in old_reasons and self.consecutive_cooldown_until == 0:
+            self.consecutive_cooldown_until = now + CONSECUTIVE_COOLDOWN_S
+        if "manual-halt" in old_reasons:
+            self.manual_halt = True
+
+        self.daily_pnl = daily_value
+        self.weekly_pnl = weekly_value
+        self.consecutive_sl = consecutive_value
+        if (daily_changed and self.daily_pnl <= -self.cfg.daily_loss_pct
+                and self.daily_halt_until <= now):
+            self.daily_halt_until = now + DAILY_HALT_S
+        if weekly_changed and self.weekly_pnl <= -self.cfg.weekly_loss_pct:
+            if not self.weekly_halt:
+                self.weekly_halt_at = now
+            self.weekly_halt = True
+        if (consecutive_changed and self.consecutive_sl >= self.cfg.consecutive_sl
+                and self.consecutive_cooldown_until <= now):
+            self.consecutive_cooldown_until = now + CONSECUTIVE_COOLDOWN_S
+            # The broker uses this floor to exclude the stops that caused this
+            # episode when the cooldown expires, preventing an endless re-latch.
+            self.consecutive_floor = now
+            self.drop_risk_tier(now)
+        self._sync_halt(now)
+        # ``reasons`` describes the thresholds met by this evaluation.  The
+        # persistent latch is exposed separately as ``trigger_reasons`` /
+        # ``latched_reasons``; this distinction keeps rollover evidence honest
+        # without erasing a still-active 24h/48h/manual control.
+        reasons: list[str] = []
+        if self.daily_pnl <= -self.cfg.daily_loss_pct:
             reasons.append("daily-loss-halt")
-        if weekly <= -self.cfg.weekly_loss_pct:
+        if self.weekly_pnl <= -self.cfg.weekly_loss_pct:
             reasons.append("weekly-loss-halt")
-        if consecutive_sl >= self.cfg.consecutive_sl:
+        if self.consecutive_sl >= self.cfg.consecutive_sl:
             reasons.append("consecutive-stop-halt")
-        if reasons:
-            self.halted = True
-            self.trigger_reasons = sorted(set(self.trigger_reasons) | set(reasons))
         return reasons
 
+    def resume(self, review_note: str = "", *, restore_risk_tier: bool = False,
+               now_ts: float | None = None) -> dict:
+        """Explicitly reset halts, optionally restoring the approved tier.
 
-__all__ = ["RiskConfig", "RiskEngine", "RiskPlan"]
+        A weekly halt (or an explicit tier restoration) always requires a
+        non-empty review note.  The note is retained as an audit field; it is
+        not silently treated as approval to weaken any other gate.
+        """
+        now = time.time() if now_ts is None else float(now_ts)
+        note = str(review_note or "").strip()
+        weekly_active = self.weekly_halt or "weekly-loss-halt" in self.trigger_reasons
+        if (weekly_active or restore_risk_tier) and not note:
+            raise ValueError("review-note-required")
+        self.manual_halt = False
+        self.daily_halt_until = 0.0
+        self.weekly_halt = False
+        self.weekly_halt_at = 0.0
+        self.consecutive_cooldown_until = 0.0
+        self.consecutive_floor = now
+        self.resumed_at = now
+        self.trigger_reasons = []
+        self.halted = False
+        self.daily_pnl = 0.0
+        self.weekly_pnl = 0.0
+        self.consecutive_sl = 0
+        self._last_daily_input = 0.0
+        self._last_weekly_input = 0.0
+        self._last_consecutive_input = 0
+        if note:
+            self.review_note = note
+            self.reviewed_at = now
+        # A later non-review resume must not erase the earlier review audit
+        # trail.  ``review_note_recorded`` in the response describes this call;
+        # the persisted review fields describe the latest actual review.
+        if restore_risk_tier:
+            self.risk_tier = 0
+            self.last_risk_tier_drop_at = 0.0
+        return {
+            "resumed_at": now,
+            "review_note_recorded": bool(note),
+            "risk_tier": self.risk_tier,
+            "effective_risk_pct": self.effective_risk_pct,
+            "risk_tier_restored": bool(restore_risk_tier),
+        }
+
+
+__all__ = [
+    "CONSECUTIVE_COOLDOWN_S", "DAILY_HALT_S", "MIN_RISK_PCT", "RISK_POLICY_VERSION",
+    "RISK_TIER_MULTIPLIERS", "RiskConfig", "RiskEngine", "RiskPlan",
+]

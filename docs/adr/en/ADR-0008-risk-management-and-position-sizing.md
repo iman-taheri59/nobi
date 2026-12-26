@@ -2,7 +2,7 @@
 
 [فارسی](../fa/ADR-0008-مدیریت-ریسک-و-حجم-دهی-پوزیشن.md) · **English**
 
-- **Status:** Accepted (implemented)
+- **Status:** Accepted; §2.4 implemented for paper, event-backtest and browser-local paths on the working branch (not deployed)
 - **Date:** 2026-02-14
 - **Deciders:** Technical Architect, Risk Owner
 - **Related ADRs:** 0001, 0007, 0009
@@ -124,3 +124,47 @@ editing one copy silently left the other. Following the same rule as
 - **the policy numbers do not change:** the defaults are exactly 3 / 6 / 3 — the
   behaviour of §2.4 before this amendment. Making a threshold configurable is not a
   recommendation to move it; that stays an operator decision with evidence behind it.
+
+## Implementation amendment — 2026-12-24: §2.4 paper risk controls
+
+The risk owner selected §2.4 as authoritative. The paper-broker path now applies
+the following policy; this is a working-branch implementation, not a deployment
+claim.
+
+1. Daily and weekly inputs combine retained `tp1`, `partial`, and `close` exit
+   events with the last-observed unrealized PnL of open legs. The percentage uses
+   current equity. The basis is
+   `retained-realized-exit-events+last-mark-unrealized-pnl`; the paper mark basis
+   is gross of entry fee, while the backtester uses its fee-aware cost basis, and
+   `complete_account_history` remains `false` because retained history is not
+   complete. Raw and risk-window amounts are exposed
+   separately as `unrealized_pnl_usd` / `risk_unrealized_pnl_usd` and the
+   corresponding realized fields.
+2. A daily threshold starts a 24-hour freeze from its first trigger. A weekly
+   threshold remains latched until an explicit resume with a non-empty review
+   note. `POST /api/paper/resume` records that note and the resume floor.
+3. Three consecutive stop-outs start a 48-hour cooldown and drop one trading-risk
+   tier. The approved ladder is `1.0 / 0.75 / 0.5 / 0.25` times the configured
+   base `risk_pct`, with the effective value
+   `max(min(base_risk_pct, 0.25%), base_risk_pct × multiplier)`. With the default
+   0.75%, the sequence is 0.75 / 0.5625 / 0.375 / 0.25%. The tier persists across
+   restart and cooldown expiry; it is not a fee tier and has no automatic recovery.
+   An explicit `restore_risk_tier=true` resume also requires a review note.
+4. The resume/stop floor excludes the stop episode that caused a cooldown, so the
+   same closed positions cannot re-latch forever. At each reviewed resume the
+   broker persists a per-open-position raw unrealized-PnL baseline and its
+   quantity. The open leg contributes only its subsequent mark change; a partial
+   or final exit stores an adjusted `risk_pnl` by allocating that baseline to the
+   sold quantity, preventing double counting. Positions opened after the resume
+   start with no baseline and count their full PnL. Repeated reads do not re-arm
+   an expired timer; a changed daily, weekly, or consecutive-stop input is a new
+   observation. Tier, cooldown, review, resume and baseline state are persisted
+   and exposed by `/api/risk/state`, including tier timestamps and review metadata.
+
+This amendment describes the paper broker, the event-driven research backtester,
+and the browser-local paper/backtest paths on this working branch; exchange-side
+controls are unchanged. The Python and JavaScript paths use the same
+realized-plus-unrealized event accounting, timed halts/cooldown and tier ladder.
+Regression coverage is in `server/tests/test_adr0008_policy.py`,
+`server/tests/test_risk_trigger_wiring.py`, and `scripts/test_risk_parity.cjs`.
+This is not a deployment or exchange-history claim.

@@ -100,6 +100,7 @@ from risk_engine import (
     DEFAULT_RISK_K,
     DEFAULT_RR_LEVELS,
     MIN_RR,
+    RISK_POLICY_VERSION,
     RiskConfig,
     RiskEngine,
     parse_risk_k,
@@ -2746,7 +2747,9 @@ def _diag_ctx() -> diagnostics.Ctx:
             "halted": risk.halted,
             "openHeat": risk.open_heat,
             "caps": {
-                "riskPct": risk.cfg.risk_pct,
+                "riskPct": risk.effective_risk_pct,
+                "baseRiskPct": risk.cfg.risk_pct,
+                "riskTier": risk.risk_tier,
                 "maxConcurrent": risk.cfg.max_concurrent,
                 "maxSingleAssetPct": risk.cfg.max_single_asset_pct,
                 "maxHeatPct": risk.cfg.max_heat_pct,
@@ -3889,7 +3892,7 @@ async def risk_whatif(payload: dict, request: Request):
         max_heat_pct=risk.cfg.max_heat_pct,
         min_cash_pct=risk.cfg.min_cash_pct,
         max_single_asset_pct=risk.cfg.max_single_asset_pct,
-        risk_pct_cap=risk.cfg.risk_pct,
+        risk_pct_cap=risk.effective_risk_pct,
         halted=bool(br.halted or risk.halted),
         notional_usd=notional_usd,
         fee_usd=fee_usd,
@@ -4055,7 +4058,7 @@ async def portfolio_allocate(payload: dict, request: Request):
         max_heat_pct=risk.cfg.max_heat_pct,
         min_cash_pct=risk.cfg.min_cash_pct,
         max_single_asset_pct=risk.cfg.max_single_asset_pct,
-        per_trade_risk_pct=risk.cfg.risk_pct,
+        per_trade_risk_pct=risk.effective_risk_pct,
         fee_pct=PAPER_FEE_PCT,
         halted=bool(br.halted or risk.halted),
         shrinkage=(float(body["shrinkage"]) if body.get("shrinkage") is not None else 0.30),
@@ -4443,9 +4446,26 @@ async def risk_state():
         "consecutiveSL": risk.consecutive_sl,
         "halted": risk.halted,
         "triggerReasons": list(risk.trigger_reasons),
+        "dailyHaltUntil": risk.daily_halt_until,
+        "weeklyHalt": risk.weekly_halt,
+        "weeklyHaltAt": risk.weekly_halt_at,
+        "consecutiveCooldownUntil": risk.consecutive_cooldown_until,
+        "consecutiveFloor": risk.consecutive_floor,
+        "riskTier": risk.risk_tier,
+        "riskTierMultiplier": risk.risk_tier_multiplier,
+        "lastRiskTierDropAt": risk.last_risk_tier_drop_at,
+        "effectiveRiskPct": risk.effective_risk_pct,
+        "resumedAt": risk.resumed_at,
+        "resumeBaselineAt": float(getattr(broker, "risk_resume_baseline_at", 0.0) or 0.0),
+        "resumeBaselineMigrated": bool(getattr(broker, "risk_resume_baseline_migrated", False)),
+        "riskPolicyVersion": RISK_POLICY_VERSION,
+        "reviewNoteRecorded": bool(risk.review_note),
+        "reviewedAt": risk.reviewed_at,
         "triggerBasis": trigger_state,
         "caps": {
-            "riskPct": risk.cfg.risk_pct,
+            "riskPct": risk.effective_risk_pct,
+            "baseRiskPct": risk.cfg.risk_pct,
+            "riskTier": risk.risk_tier,
             "maxConcurrent": risk.cfg.max_concurrent,
             "maxSingleAssetPct": risk.cfg.max_single_asset_pct,
             "maxHeatPct": risk.cfg.max_heat_pct,
@@ -4879,6 +4899,7 @@ async def paper_halt(request: Request, flat: bool = Query(False)):
     # book that was supposed to be empty.
     broker.halted = True
     risk.halted = True
+    risk.manual_halt = True
     risk.trigger_reasons = sorted(set(getattr(risk, "trigger_reasons", []) or []) | {"manual-halt"})
     broker.save()  # the latch must outlive the process
 
@@ -4923,18 +4944,31 @@ async def paper_resume(request: Request):
     """
     broker = get_broker(EQUITY, client, risk)
     was = broker.halted or risk.halted
+    try:
+        payload = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    note = str(payload.get("review_note") or payload.get("reviewNote") or "").strip()
+    restore_tier = payload.get("restore_risk_tier", False) is True
+    try:
+        resumed = risk.resume(note, restore_risk_tier=restore_tier)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     broker.halted = False
-    risk.halted = False
-    risk.trigger_reasons = []
-    # Clearing the flag was not enough: the daily/weekly/streak inputs are
-    # recomputed from the retained exit events on every scan, so the same three
-    # closed stops that armed the switch re-armed it before the next order. The
-    # operator's decision now moves the window start forward.
-    risk.resumed_at = time.time()
     broker.last_error = None
+    # Snapshot open-leg marks in the same reviewed resume transaction.  Without
+    # this baseline the next refresh would count the old unrealized loss again.
+    broker.capture_resume_baseline(now_ts=risk.resumed_at)
     broker.save()
     log.warning("paper trading resumed by API request (was halted=%s)", was)
-    audit_id = audit("paper.resume", detail={"was_halted": was}, request=request)
+    audit_id = audit("paper.resume", detail={
+        "was_halted": was,
+        "review_note_recorded": resumed["review_note_recorded"],
+        "restore_risk_tier": resumed["risk_tier_restored"],
+        "risk_tier": resumed["risk_tier"],
+    }, request=request)
     tg = await notify.send(
         f"✅ Nobi: kill switch cleared (was halted={was})\n"
         f"risk windows restart from {datetime.fromtimestamp(risk.resumed_at, UTC).isoformat()}\n"
@@ -4944,6 +4978,10 @@ async def paper_resume(request: Request):
         "halted": False,
         "resumed": was,
         "resumed_at": datetime.fromtimestamp(risk.resumed_at, UTC).isoformat(),
+        "review_note_recorded": resumed["review_note_recorded"],
+        "risk_tier": resumed["risk_tier"],
+        "effective_risk_pct": resumed["effective_risk_pct"],
+        "risk_tier_restored": resumed["risk_tier_restored"],
         "audit_id": audit_id,
         "telegram": tg,
     }
@@ -5020,6 +5058,12 @@ _AUTO_APPROVE_LOADED = [False]
 AUTO_APPROVE_INTERVAL_S = max(5.0, float(os.getenv("NBX_AUTO_APPROVE_INTERVAL_S", "60")))
 AUTO_APPROVE_TF = (os.getenv("NBX_AUTO_APPROVE_TF", "15m") or "15m").strip()
 AUTO_APPROVE_COOLDOWN_S = max(0.0, float(os.getenv("NBX_AUTO_APPROVE_COOLDOWN_S", "1800")))
+# A failed refresh must not become a new exchange request on every 60-second
+# tick.  Successful refreshes are driven by cache age; this is only a retry
+# throttle for failures/in-flight work.
+AUTO_APPROVE_REFRESH_RETRY_S = max(30.0, AUTO_APPROVE_INTERVAL_S)
+_AUTO_APPROVE_REFRESH_INFLIGHT: dict[str, asyncio.Task] = {}
+_AUTO_APPROVE_REFRESH_ATTEMPTED: dict[str, float] = {}
 _AUTO_APPROVE_LAST: dict[str, float] = {}
 _AUTO_APPROVE_STATE: dict[str, Any] = {
     "last_tick_at": None,
@@ -5089,6 +5133,91 @@ def _composite_admissible(snap: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return math.isfinite(score) and score >= queue_policy.MIN_COMPOSITE
+
+
+def _auto_approve_refresh_needed(tf: str, candidates: list[dict]) -> bool:
+    """Should a stale cache be refreshed for this auto-approve pass?
+
+    Refresh is deliberately limited to a cache whose bars are still inside the
+    queue window.  An expired bar, an invalid context, or missing bar
+    provenance means "do not refresh and do not approve"; a rescan must never
+    be used to move an expired approval back into the eligible window.
+    """
+    if not candidates:
+        return False
+    bars = (_cached.get("signals_bars", {}) or {}).get(tf) or {}
+    if not isinstance(bars, dict) or not bars:
+        return False
+    contexts: list[dict] = []
+    for snap in candidates:
+        sym = str((snap or {}).get("symbol") or "").upper()
+        if not sym or sym not in bars or bars.get(sym) is None:
+            return False
+        try:
+            current = _queue_context(sym, tf, "buy")
+        except Exception:
+            # A broken provenance read is not a reason to go to the exchange.
+            return False
+        if not current.get("ok"):
+            # In particular, queue-signal-expired stays expired.  Other
+            # invalid contexts likewise remain fail-closed.
+            return False
+        contexts.append(current)
+    for current in contexts:
+        age = current.get("scan_age_s")
+        if current.get("stale"):
+            return True
+        if not isinstance(age, (int, float)) or not math.isfinite(age):
+            return True
+        if age < 0 or age > MAX_SCAN_AGE_CEILING_S:
+            return True
+    return False
+
+
+async def _refresh_auto_approve_signals(
+    tf: str, candidates: list[dict], now: float,
+) -> str:
+    """Refresh stale auto-approve input, coalescing concurrent callers.
+
+    The returned status is diagnostic only.  The caller always re-reads the
+    cache and runs the ordinary queue/risk gates afterwards; a refresh never
+    bypasses those gates.  Failed refreshes are throttled so a broken upstream
+    cannot turn every automatic tick into another exchange request.
+    """
+    if not _auto_approve_refresh_needed(tf, candidates):
+        return "not-needed"
+
+    existing = _AUTO_APPROVE_REFRESH_INFLIGHT.get(tf)
+    if existing is not None and not existing.done():
+        # Do not cancel a shared refresh when one caller goes away.
+        await asyncio.shield(existing)
+        return "coalesced"
+
+    last = _AUTO_APPROVE_REFRESH_ATTEMPTED.get(tf)
+    if last is not None and 0 <= now - last < AUTO_APPROVE_REFRESH_RETRY_S:
+        return "throttled"
+    _AUTO_APPROVE_REFRESH_ATTEMPTED[tf] = now
+
+    async def run() -> bool:
+        try:
+            await rescan(tf)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("auto-approve scan refresh failed for %s: %s", tf, exc)
+            return False
+        return True
+
+    task = asyncio.create_task(run())
+    _AUTO_APPROVE_REFRESH_INFLIGHT[tf] = task
+
+    def finished(done_task: asyncio.Task) -> None:
+        if _AUTO_APPROVE_REFRESH_INFLIGHT.get(tf) is done_task:
+            _AUTO_APPROVE_REFRESH_INFLIGHT.pop(tf, None)
+
+    task.add_done_callback(finished)
+    ok = await asyncio.shield(task)
+    return "refreshed" if ok else "failed"
 
 
 async def auto_tick(tf: str = "15m") -> dict:
@@ -5274,23 +5403,53 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
     trigger_state = broker.refresh_risk_triggers(now)
     out: dict[str, Any] = {
         "considered": 0, "placed": 0, "refused": [], "risk_triggers": trigger_state,
-        "armed": AUTO_APPROVE.armed(), "tf": tf,
+        "armed": AUTO_APPROVE.armed(), "tf": tf, "scan_refresh": "off",
     }
     if not AUTO_APPROVE.armed():
         _AUTO_APPROVE_STATE.update({"last_tick_at": now, "last_action": "off"})
         return out
-    pool = _cached.get("signals_by_tf", {}).get(tf) or {}
-    ranked = sorted(
-        (r for r in pool.values() if r and str(r.get("direction") or "").upper() == "LONG"),
-        key=lambda r: float(r.get("composite") or 0),
-        reverse=True,
+    def select_candidates() -> list[dict]:
+        pool = _cached.get("signals_by_tf", {}).get(tf) or {}
+        ranked = sorted(
+            (r for r in pool.values() if r and str(r.get("direction") or "").upper() == "LONG"),
+            key=lambda r: float(r.get("composite") or 0),
+            reverse=True,
+        )
+        return [
+            r for r in ranked
+            if AUTO_APPROVE.mode_for(str(r.get("symbol") or "")) == "paper"
+            and EXEC_MODE.mode_for(str(r.get("symbol") or "")) == "semi"
+            and _composite_admissible(r)
+        ][:5]
+
+    candidates = select_candidates()
+    broker_risk = getattr(broker, "risk", risk)
+    risk_halted = bool(
+        getattr(broker, "halted", False)
+        or getattr(broker_risk, "halted", False)
+        or getattr(risk, "halted", False)
     )
-    candidates = [
-        r for r in ranked
-        if AUTO_APPROVE.mode_for(str(r.get("symbol") or "")) == "paper"
-        and EXEC_MODE.mode_for(str(r.get("symbol") or "")) == "semi"
-        and _composite_admissible(r)
-    ][:5]
+    if risk_halted:
+        # A kill switch is not a reason to spend exchange rate budget refreshing
+        # prices that cannot be used for an order.
+        refresh_status = "risk-halted"
+    else:
+        try:
+            refresh_status = await _refresh_auto_approve_signals(tf, candidates, now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Refresh is an optimization, never permission to bypass a gate.
+            log.warning("auto-approve refresh failed closed for %s: %s", tf, exc)
+            refresh_status = "failed"
+    out["scan_refresh"] = refresh_status
+    if refresh_status in {"refreshed", "coalesced", "failed", "throttled"}:
+        # The scan may have taken long enough to cross a bar/scan boundary.
+        # Re-read both risk and the cache; never reuse a pre-refresh signal key.
+        now = time.time()
+        trigger_state = broker.refresh_risk_triggers(now)
+        out["risk_triggers"] = trigger_state
+        candidates = select_candidates()
 
     for snap in candidates:
         sym = str(snap.get("symbol") or "").upper()
@@ -5311,8 +5470,18 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             refuse(str(current.get("error") or "queue-context-invalid"))
             continue
         scan_age = current.get("scan_age_s")
-        if isinstance(scan_age, (int, float)) and math.isfinite(scan_age) and scan_age > MAX_SCAN_AGE_CEILING_S:
-            refuse("scan-too-old", scan_age_s=round(float(scan_age), 1))
+        finite_age = isinstance(scan_age, (int, float)) and math.isfinite(scan_age)
+        if current.get("stale"):
+            # Missing/future clocks are stale too; never let a missing age fall
+            # through to sizing or the order path.
+            reason = str(current.get("stale_reason") or "scan-too-old")
+            refuse(reason, scan_age_s=round(float(scan_age), 1) if finite_age else None)
+            continue
+        if not finite_age or scan_age < 0 or scan_age > MAX_SCAN_AGE_CEILING_S:
+            refuse(
+                "scan-too-old",
+                scan_age_s=round(float(scan_age), 1) if finite_age else None,
+            )
             continue
         if now - _AUTO_APPROVE_LAST.get(sym, 0.0) < AUTO_APPROVE_COOLDOWN_S:
             # Same candle, already attempted: the per-candle idempotency key
@@ -5333,6 +5502,21 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
         atr = _finite_pos_or_none((snap.get("risk") or {}).get("atr"))
         if entry is None or atr is None:
             refuse("queue-signal-values-invalid")
+            continue
+        active_risk = getattr(broker, "risk", risk)
+        active_halted = bool(
+            getattr(broker, "halted", False)
+            or getattr(active_risk, "halted", False)
+            or getattr(risk, "halted", False)
+        )
+        if active_halted:
+            # This is the same latch read by RiskEngine.evaluate, but it is
+            # checked before FX/order I/O as well.  Queue freshness/expiry was
+            # deliberately evaluated above, so their fail-closed reasons win.
+            reasons = list(getattr(active_risk, "trigger_reasons", []) or [])
+            if not reasons:
+                reasons = list(getattr(risk, "trigger_reasons", []) or [])
+            refuse(",".join(["kill-switch-armed", *reasons]))
             continue
         eq, _start = _live_equity()
         rate = await _fx(sym)

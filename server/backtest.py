@@ -22,7 +22,7 @@ import json
 import math
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -31,7 +31,7 @@ import pandas as pd
 
 from fees import FEE_ACCOUNT_TIER_VERIFIED, FEE_PCT, FEE_SOURCE
 from journal import candles_identity
-from risk_engine import DEFAULT_RR_LEVELS
+from risk_engine import DEFAULT_RR_LEVELS, RISK_POLICY_VERSION, RiskConfig, RiskEngine
 from storage import writable_dir
 from ta_engine import candles_to_df, ta_score_series
 
@@ -125,6 +125,8 @@ class BTTrade:
     r_multiple: float | None = None
     tp1_done: bool = False
     ambiguous: bool = False
+    #: Stable identity for retained exit events and reviewed-resume baselines.
+    id: str = ""
 
     @property
     def entry_ts(self) -> str:
@@ -176,6 +178,7 @@ def _cfg_hash(cfg: dict) -> str:
         "daily_loss_halt_pct": cfg.get("daily_loss_halt_pct", 3.0),
         "weekly_loss_halt_pct": cfg.get("weekly_loss_halt_pct", 6.0),
         "consecutive_sl_halt": cfg.get("consecutive_sl_halt", 3),
+        "risk_policy_version": RISK_POLICY_VERSION,
         "basis": list(BACKTEST_COMPONENTS),
     }
     return hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:8]
@@ -234,6 +237,7 @@ class EventBacktester:
         self._reset_risk_triggers()
 
     def _reset_risk_triggers(self) -> None:
+        """Reset the event ledger and use the same policy engine as paper."""
         self.trigger_halted = False
         self.trigger_reasons: set[str] = set()
         self.trigger_day: str | None = None
@@ -241,6 +245,22 @@ class EventBacktester:
         self.trigger_daily_pnl = 0.0
         self.trigger_weekly_pnl = 0.0
         self.trigger_consecutive_sl = 0
+        self.trigger_unrealized_pnl = 0.0
+        self.risk = RiskEngine(RiskConfig(
+            equity=self.initial_equity,
+            risk_pct=self.risk_pct,
+            daily_loss_pct=self.daily_loss_halt_pct,
+            weekly_loss_pct=self.weekly_loss_halt_pct,
+            consecutive_sl=self.consecutive_sl_halt,
+        ))
+        # Every TP1/partial/final exit is an event, not just the final close.
+        # Keeping the portion-level PnL is necessary when a candle marks the
+        # remaining leg while an earlier partial exit is inside the window.
+        self.exit_events: list[dict] = []
+        self.resume_baselines: dict[str, dict[str, float]] = {}
+        self.resume_baseline_at = 0.0
+        self._last_risk_evidence: dict = {}
+        self._last_mark = 0.0
 
     # ---------------- helpers ----------------
     def _ts_ms(self, v) -> float:
@@ -248,33 +268,178 @@ class EventBacktester:
             return float(v.timestamp()) * 1000
         return float(v) * 1000
 
-    def _note_closed(self, tr: BTTrade) -> None:
-        """Update the same loss/stop-streak gates used by the paper broker."""
+    def _position_unrealized(self, tr: BTTrade, mark: float) -> float | None:
+        """Mark a remaining backtest leg on the same fee basis as its exits."""
+        try:
+            qty = float(tr.qty)
+            entry = float(tr.entry)
+            mark = float(mark)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if qty <= 0 or entry <= 0 or mark <= 0:
+            return None
+        direction = 1.0 if tr.side == "buy" else -1.0
+        # The backtester charges the entry fee in its cost basis and the exit
+        # fee in _close_part.  Include the entry fee here so a mark-to-mark
+        # delta and a later exit delta use the same accounting basis.
+        pnl = direction * (mark - entry) * qty - entry * qty * self.fee_pct
+        return pnl if math.isfinite(pnl) else None
+
+    def _raw_unrealized(self, mark: float) -> float:
+        return sum(pnl for tr in self.positions
+                   if (pnl := self._position_unrealized(tr, mark)) is not None)
+
+    def _baseline_for_trade(self, tr: BTTrade) -> tuple[float, float] | None:
+        if self.risk.resumed_at <= 0:
+            return None
+        value = self.resume_baselines.get(tr.id)
+        if not isinstance(value, dict):
+            return None
+        try:
+            pnl = float(value["pnl_usd"])
+            qty = float(value["filled_qty"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if qty <= 0 or not math.isfinite(pnl) or not math.isfinite(qty):
+            return None
+        return pnl, qty
+
+    def _remaining_baseline(self, tr: BTTrade) -> tuple[float, float] | None:
+        value = self._baseline_for_trade(tr)
+        if value is None:
+            return None
+        pnl, original_qty = value
+        ratio = min(1.0, max(0.0, float(tr.qty) / original_qty))
+        return pnl * ratio, original_qty
+
+    def _risk_unrealized(self, mark: float) -> float:
+        total = 0.0
+        for tr in self.positions:
+            raw = self._position_unrealized(tr, mark)
+            if raw is None:
+                continue
+            baseline = self._remaining_baseline(tr)
+            total += raw - baseline[0] if baseline is not None else raw
+        return total
+
+    def _risk_exit_pnl(self, tr: BTTrade, qty: float, pnl: float) -> tuple[float, float]:
+        baseline = self._baseline_for_trade(tr)
+        if baseline is None or qty <= 0:
+            return pnl, 0.0
+        baseline_pnl, original_qty = baseline
+        allocated = baseline_pnl * min(1.0, qty / original_qty)
+        return pnl - allocated, allocated
+
+    def _event_risk_pnl(self, event: dict) -> float:
+        raw = float(event.get("pnl", 0.0) or 0.0)
+        if self.risk.resumed_at <= 0:
+            return raw
+        if "risk_pnl" in event:
+            return float(event["risk_pnl"])
+        tr = next((p for p in [*self.positions, *self.closed] if p.id == event.get("position_id")), None)
+        if tr is None:
+            return raw
+        baseline = self._baseline_for_trade(tr)
+        if baseline is None:
+            return raw
+        baseline_pnl, original_qty = baseline
+        return raw - baseline_pnl * min(1.0, float(event.get("qty", 0.0)) / original_qty)
+
+    def _capture_resume_baseline(self, now_ts: float, mark: float, *, migrate: bool = False) -> None:
+        self.resume_baseline_at = float(now_ts)
+        self.resume_baselines = {}
+        for tr in self.positions:
+            if migrate and self.risk.resumed_at > 0 and self._ts_ms(tr.entry_t) / 1000 >= self.risk.resumed_at:
+                continue
+            pnl = self._position_unrealized(tr, mark)
+            if pnl is not None:
+                self.resume_baselines[tr.id] = {"pnl_usd": pnl, "filled_qty": float(tr.qty)}
+
+    def _ensure_resume_baseline(self, mark: float) -> None:
+        floor = self.risk.resumed_at
+        if floor > 0 and self.resume_baseline_at != floor:
+            self._capture_resume_baseline(floor, mark, migrate=True)
+
+    def resume(self, review_note: str = "", *, now_ts: float | None = None,
+               mark_price: float | None = None, restore_risk_tier: bool = False) -> dict:
+        """Reviewed resume with the same open-leg baseline rule as paper."""
+        now = time.time() if now_ts is None else float(now_ts)
+        result = self.risk.resume(review_note, restore_risk_tier=restore_risk_tier, now_ts=now)
+        mark = float(mark_price) if mark_price is not None else self._last_mark
+        # A caller normally supplies the current candle close.  With no open
+        # legs the mark is irrelevant; with open legs and no mark, use entry as
+        # a conservative, explicit fallback rather than making up a new price.
+        if mark <= 0 and self.positions:
+            mark = float(self.positions[0].entry)
+        self._capture_resume_baseline(now, mark)
+        self.trigger_halted = self.risk.halted
+        self.trigger_reasons = set(self.risk.trigger_reasons)
+        self._refresh_risk(now, mark)
+        return result
+
+    def _refresh_risk(self, now_ts: float, mark: float) -> None:
+        """Evaluate realized events plus the current open-leg mark at a bar."""
+        self._last_mark = float(mark)
+        self._ensure_resume_baseline(mark)
         if not self.risk_triggers_enabled:
+            self.trigger_halted = False
+            self.trigger_reasons = set()
             return
-        stamp = datetime.fromtimestamp(self._ts_ms(tr.exit_t) / 1000, UTC)
-        day = stamp.date().isoformat()
-        iso = stamp.isocalendar()
-        week = (iso.year, iso.week)
-        if day != self.trigger_day:
-            self.trigger_day = day
-            self.trigger_daily_pnl = 0.0
-        if week != self.trigger_week:
-            self.trigger_week = week
-            self.trigger_weekly_pnl = 0.0
-        pnl_pct = tr.realized_pnl / max(self.equity, 1e-9) * 100
-        self.trigger_daily_pnl += pnl_pct
-        self.trigger_weekly_pnl += pnl_pct
-        initial_stop = tr.reason in {"sl", "sl-ambiguous"}
-        self.trigger_consecutive_sl = self.trigger_consecutive_sl + 1 if initial_stop else 0
-        if self.trigger_daily_pnl <= -self.daily_loss_halt_pct:
-            self.trigger_reasons.add("daily-loss-halt")
-        if self.trigger_weekly_pnl <= -self.weekly_loss_halt_pct:
-            self.trigger_reasons.add("weekly-loss-halt")
-        if self.trigger_consecutive_sl >= self.consecutive_sl_halt:
-            self.trigger_reasons.add("consecutive-stop-halt")
-        if self.trigger_reasons:
-            self.trigger_halted = True
+        stamp = datetime.fromtimestamp(now_ts, UTC)
+        day_start = datetime(stamp.year, stamp.month, stamp.day, tzinfo=UTC).timestamp()
+        week_start = (datetime(stamp.year, stamp.month, stamp.day, tzinfo=UTC)
+                      - timedelta(days=stamp.weekday())).timestamp()
+        floor = self.risk.resumed_at
+        day_start = max(day_start, floor)
+        week_start = max(week_start, floor)
+        daily_realized = weekly_realized = 0.0
+        daily_risk_realized = weekly_risk_realized = 0.0
+        for event in self.exit_events:
+            ts = float(event["ts"])
+            raw = float(event.get("pnl", 0.0) or 0.0)
+            risk_pnl = self._event_risk_pnl(event)
+            if ts >= day_start:
+                daily_realized += raw
+                daily_risk_realized += risk_pnl
+            if ts >= week_start:
+                weekly_realized += raw
+                weekly_risk_realized += risk_pnl
+        raw_unrealized = self._raw_unrealized(mark)
+        risk_unrealized = self._risk_unrealized(mark)
+        equity = max(float(self.equity), 1e-9)
+        daily_pct = (daily_risk_realized + risk_unrealized) / equity * 100
+        weekly_pct = (weekly_risk_realized + risk_unrealized) / equity * 100
+
+        # Derive the streak from fully closed initial-stop exits, just as the
+        # paper broker does.  TP1/partial exits do not masquerade as a new stop.
+        cooldown_active = self.risk.consecutive_cooldown_until > now_ts
+        consecutive_floor = self.risk.consecutive_floor
+        closed = sorted((p for p in self.closed
+                         if p.exit_t is not None and self._ts_ms(p.exit_t) / 1000 >= floor),
+                        key=lambda p: self._ts_ms(p.exit_t))
+        if not cooldown_active and consecutive_floor > floor:
+            closed = [p for p in closed if self._ts_ms(p.exit_t) / 1000 > consecutive_floor]
+        streak = 0
+        for tr in closed:
+            streak = streak + 1 if tr.reason in {"sl", "sl-ambiguous"} else 0
+        reasons = self.risk.triggers(daily_pct, weekly_pct, streak, now_ts=now_ts)
+        self.trigger_halted = self.risk.halted
+        self.trigger_reasons = set(self.risk.trigger_reasons)
+        self.trigger_day = stamp.date().isoformat()
+        self.trigger_week = (stamp.isocalendar().year, stamp.isocalendar().week)
+        self.trigger_daily_pnl = daily_pct
+        self.trigger_weekly_pnl = weekly_pct
+        self.trigger_consecutive_sl = streak
+        self.trigger_unrealized_pnl = risk_unrealized
+        self._last_risk_evidence = {
+            "realized_daily_pnl_usd": daily_realized,
+            "realized_weekly_pnl_usd": weekly_realized,
+            "risk_realized_daily_pnl_usd": daily_risk_realized,
+            "risk_realized_weekly_pnl_usd": weekly_risk_realized,
+            "unrealized_pnl_usd": raw_unrealized,
+            "risk_unrealized_pnl_usd": risk_unrealized,
+            "reasons": reasons,
+        }
 
     def _close_part(self, tr: BTTrade, ts: Any, px: float, frac: float, reason: str):
         qty = tr.qty * frac if frac < 1 else tr.qty
@@ -285,17 +450,31 @@ class EventBacktester:
         fee_out = notional_out * self.fee_pct
         cost_basis = tr.entry * qty
         pnl = notional_out - fee_out - cost_basis * (1 + self.fee_pct)
+        full_exit = tr.qty - qty <= 1e-12
+        if not tr.id:
+            tr.id = f"trade-{self._ts_ms(ts)}-{len(self.exit_events)}"
+        risk_pnl, allocated_resume_baseline = self._risk_exit_pnl(tr, qty, pnl)
+        kind = "tp1" if reason == "tp1" else ("close" if full_exit else "partial")
+        self.exit_events.append({
+            "ts": self._ts_ms(ts) / 1000,
+            "kind": kind,
+            "position_id": tr.id,
+            "qty": float(qty),
+            "pnl": float(pnl),
+            "risk_pnl": float(risk_pnl),
+            "risk_resume_baseline_pnl": float(allocated_resume_baseline),
+            "reason": reason,
+        })
         tr.realized_pnl += pnl
         tr.qty -= qty
         self.cash += notional_out - fee_out
         tr.exit_t, tr.exit = ts, fill
         tr.reason = reason
-        if tr.qty <= 1e-12:
+        if full_exit:
             tr.qty = 0.0
             self.positions = [p for p in self.positions if p is not tr]
             tr.r_multiple = (tr.realized_pnl / tr.risk_amount) if tr.risk_amount > 0 else None
             self.closed.append(tr)
-            self._note_closed(tr)
 
     # ---------------- core loop ----------------
     def run_symbol(
@@ -383,6 +562,14 @@ class EventBacktester:
                     if hit_tp2:
                         self._close_part(tr, row_ts, tr.tp2, 1.0, "tp2")
 
+            # Mark the post-exit book before admitting a new entry.  This is
+            # the same realized+unrealized input used by the paper refresh;
+            # entries on this candle are evaluated against that risk state.
+            now_ts = self._ts_ms(row_ts) / 1000
+            open_val = sum(cl * tr.qty for tr in self.positions)
+            self.equity = float(self.cash + open_val)
+            self._refresh_risk(now_ts, cl)
+
             # ---- 2) entries on the close of the signal candle ----
             sig = signals[i] if signals and i < len(signals) else None
             if (sig and sig.get("direction") == "LONG" and sig.get("score", 0) >= self.min_score
@@ -397,7 +584,9 @@ class EventBacktester:
                     stop = entry - self.stop_k * atr_v
                     stop_dist = entry - stop
                     if stop_dist > 0:
-                        risk_amt = self.equity * self.risk_pct / 100
+                        effective_risk_pct = (self.risk.effective_risk_pct
+                                              if self.risk_triggers_enabled else self.risk_pct)
+                        risk_amt = self.equity * effective_risk_pct / 100
                         qty = risk_amt / stop_dist
                         # ADR-0008: never exceed the single-asset cap.
                         cap_qty = (self.equity * self.max_single_asset_pct / 100) / entry
@@ -411,6 +600,7 @@ class EventBacktester:
                             self.cash -= float(cost)
                             self.positions.append(
                                 BTTrade(
+                                    id=f"{symbol}-{uuid4().hex[:8]}",
                                     side="buy",
                                     entry_t=row_ts,
                                     entry=fill,
@@ -433,7 +623,11 @@ class EventBacktester:
             self._close_part(tr, ts_col.iloc[end - 1], float(closes.iat[end - 1]), 1.0, "eod")
 
         # Settlement is reporting/accounting, not another bar or another fill.
+        # Refresh once after the edge exits so the report does not hide their
+        # realized PnL or a newly armed stop from its risk evidence.
         self.equity = float(self.cash)
+        self._refresh_risk(self._ts_ms(ts_col.iloc[end - 1]) / 1000,
+                           float(closes.iat[end - 1]))
         if self.equity_curve:
             self.equity_curve[-1][1] = round(self.equity, 2)
         return self._result(df, symbol, tf, start, end)
@@ -488,17 +682,30 @@ class EventBacktester:
             ambiguous_exits=sum(1 for t in self.closed if t.ambiguous),
             risk_triggers={
                 "enabled": self.risk_triggers_enabled,
+                "policy_version": RISK_POLICY_VERSION,
                 "halted": self.trigger_halted,
                 "reasons": sorted(self.trigger_reasons),
+                "threshold_reasons": list(self._last_risk_evidence.get("reasons", [])),
+                "latched_reasons": sorted(self.trigger_reasons),
                 "daily_pnl_pct": round(self.trigger_daily_pnl, 6),
                 "weekly_pnl_pct": round(self.trigger_weekly_pnl, 6),
                 "consecutive_sl": self.trigger_consecutive_sl,
+                "realized_daily_pnl_usd": round(self._last_risk_evidence.get("realized_daily_pnl_usd", 0.0), 6),
+                "realized_weekly_pnl_usd": round(self._last_risk_evidence.get("realized_weekly_pnl_usd", 0.0), 6),
+                "unrealized_pnl_usd": round(self._last_risk_evidence.get("unrealized_pnl_usd", 0.0), 6),
+                "risk_unrealized_pnl_usd": round(self._last_risk_evidence.get("risk_unrealized_pnl_usd", 0.0), 6),
+                "daily_halt_until": self.risk.daily_halt_until,
+                "weekly_halt": self.risk.weekly_halt,
+                "consecutive_cooldown_until": self.risk.consecutive_cooldown_until,
+                "risk_tier": self.risk.risk_tier,
+                "effective_risk_pct": self.risk.effective_risk_pct,
+                "resumed_at": self.risk.resumed_at,
                 "limits": {
                     "daily_loss_pct": self.daily_loss_halt_pct,
                     "weekly_loss_pct": self.weekly_loss_halt_pct,
                     "consecutive_sl": self.consecutive_sl_halt,
                 },
-                "basis": "realized-pnl-over-last-marked-equity",
+                "basis": "retained-exit-events+last-mark-unrealized-pnl",
             },
             equity_curve=[list(x) for x in self.equity_curve],
             sample_trades=[

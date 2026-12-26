@@ -725,6 +725,181 @@
   NBX.Risk = { preflight, DEFAULTS: RISK_DEFAULTS, MIN_RR, executionPlanError };
   NBX.preflight = preflight;
 
+  /* A JavaScript port of server/risk_engine.py's §2.4 state machine.  The
+   * offline paper book and offline backtest both use this object; keeping a
+   * second set of threshold literals here would make the two fallbacks drift. */
+  const RISK_TIER_MULTIPLIERS = [1.0, 0.75, 0.5, 0.25];
+  const DAILY_HALT_S = 24 * 60 * 60;
+  const CONSECUTIVE_COOLDOWN_S = 48 * 60 * 60;
+  const MIN_RISK_PCT = 0.25;
+  const RISK_POLICY_VERSION = 'adr0008-2.4-resume-baseline-v1';
+
+  class RiskEngine {
+    constructor(cfg = {}) {
+      this.cfg = Object.assign({
+        equity: 100000, risk_pct: 0.75, daily_loss_pct: 3.0,
+        weekly_loss_pct: 6.0, consecutive_sl: 3,
+      }, cfg || {});
+      this.open_heat = 0;
+      this._reset();
+    }
+
+    _reset() {
+      this.daily_pnl = 0;
+      this.weekly_pnl = 0;
+      this.consecutive_sl = 0;
+      this.trigger_reasons = [];
+      this.halted = false;
+      this.resumed_at = 0;
+      this.manual_halt = false;
+      this.daily_halt_until = 0;
+      this.weekly_halt = false;
+      this.weekly_halt_at = 0;
+      this.consecutive_cooldown_until = 0;
+      this.consecutive_floor = 0;
+      this.last_risk_tier_drop_at = 0;
+      this.risk_tier = 0;
+      this.review_note = '';
+      this.reviewed_at = 0;
+      this._last_daily_input = null;
+      this._last_weekly_input = null;
+      this._last_consecutive_input = null;
+    }
+
+    get risk_tier_multiplier() {
+      const index = Math.max(0, Math.min(Math.trunc(this.risk_tier) || 0,
+        RISK_TIER_MULTIPLIERS.length - 1));
+      return RISK_TIER_MULTIPLIERS[index];
+    }
+
+    get effective_risk_pct() {
+      const base = Math.max(0, +this.cfg.risk_pct || 0);
+      const floor = Math.min(base, MIN_RISK_PCT);
+      return Math.max(floor, base * this.risk_tier_multiplier);
+    }
+
+    drop_risk_tier(now) {
+      const stamp = now == null ? Date.now() / 1000 : +now;
+      if (this.risk_tier < RISK_TIER_MULTIPLIERS.length - 1) {
+        this.risk_tier += 1;
+        this.last_risk_tier_drop_at = stamp;
+      }
+      return this.risk_tier;
+    }
+
+    _sync_halt(now) {
+      const old = new Set(this.trigger_reasons || []);
+      if (old.has('weekly-loss-halt')) this.weekly_halt = true;
+      const legacyManual = !!this.halted && old.size === 0;
+      if (this.manual_halt || old.has('manual-halt') || legacyManual) this.manual_halt = true;
+      const reasons = [];
+      if (this.manual_halt) reasons.push('manual-halt');
+      if (this.daily_halt_until > now) reasons.push('daily-loss-halt');
+      if (this.weekly_halt) reasons.push('weekly-loss-halt');
+      if (this.consecutive_cooldown_until > now) reasons.push('consecutive-stop-halt');
+      const known = new Set(['manual-halt', 'daily-loss-halt', 'weekly-loss-halt',
+        'consecutive-stop-halt']);
+      for (const reason of old) if (!known.has(reason)) reasons.push(reason);
+      this.trigger_reasons = Array.from(new Set(reasons)).sort();
+      this.halted = this.trigger_reasons.length > 0;
+      return this.trigger_reasons;
+    }
+
+    triggers(portfolioPnlToday, weekly, consecutive, now) {
+      const stamp = now == null ? Date.now() / 1000 : +now;
+      const old = new Set(this.trigger_reasons || []);
+      const daily = +portfolioPnlToday || 0;
+      const week = +weekly || 0;
+      const streak = Math.trunc(+consecutive || 0);
+      const dailyLimit = Number.isFinite(+this.cfg.daily_loss_pct) ? +this.cfg.daily_loss_pct : 3.0;
+      const weeklyLimit = Number.isFinite(+this.cfg.weekly_loss_pct) ? +this.cfg.weekly_loss_pct : 6.0;
+      const consecutiveLimit = Number.isFinite(+this.cfg.consecutive_sl)
+        ? Math.trunc(+this.cfg.consecutive_sl) : 3;
+      const first = this._last_daily_input === null && this._last_weekly_input === null
+        && this._last_consecutive_input === null;
+      let dailyChanged = this._last_daily_input !== daily;
+      let weeklyChanged = this._last_weekly_input !== week;
+      let consecutiveChanged = this._last_consecutive_input !== streak;
+      if (first) {
+        if (this.daily_halt_until || old.has('daily-loss-halt')) dailyChanged = false;
+        if (this.weekly_halt || old.has('weekly-loss-halt')) weeklyChanged = false;
+        if (this.consecutive_cooldown_until || old.has('consecutive-stop-halt')) consecutiveChanged = false;
+      }
+      this._last_daily_input = daily;
+      this._last_weekly_input = week;
+      this._last_consecutive_input = streak;
+      if (old.has('daily-loss-halt') && this.daily_halt_until === 0) this.daily_halt_until = stamp + DAILY_HALT_S;
+      if (old.has('weekly-loss-halt')) {
+        this.weekly_halt = true;
+        if (!this.weekly_halt_at) this.weekly_halt_at = stamp;
+      }
+      if (old.has('consecutive-stop-halt') && this.consecutive_cooldown_until === 0) {
+        this.consecutive_cooldown_until = stamp + CONSECUTIVE_COOLDOWN_S;
+      }
+      if (old.has('manual-halt')) this.manual_halt = true;
+      this.daily_pnl = daily;
+      this.weekly_pnl = week;
+      this.consecutive_sl = streak;
+      if (dailyChanged && daily <= -dailyLimit
+          && this.daily_halt_until <= stamp) this.daily_halt_until = stamp + DAILY_HALT_S;
+      if (weeklyChanged && week <= -weeklyLimit) {
+        if (!this.weekly_halt) this.weekly_halt_at = stamp;
+        this.weekly_halt = true;
+      }
+      if (consecutiveChanged && streak >= consecutiveLimit
+          && this.consecutive_cooldown_until <= stamp) {
+        this.consecutive_cooldown_until = stamp + CONSECUTIVE_COOLDOWN_S;
+        this.consecutive_floor = stamp;
+        this.drop_risk_tier(stamp);
+      }
+      this._sync_halt(stamp);
+      const reasons = [];
+      if (daily <= -dailyLimit) reasons.push('daily-loss-halt');
+      if (week <= -weeklyLimit) reasons.push('weekly-loss-halt');
+      if (streak >= consecutiveLimit) reasons.push('consecutive-stop-halt');
+      return reasons;
+    }
+
+    resume(note = '', options = {}, now) {
+      const stamp = now == null ? Date.now() / 1000 : +now;
+      const opts = options || {};
+      const text = String(note || '').trim();
+      const weeklyActive = this.weekly_halt || (this.trigger_reasons || []).includes('weekly-loss-halt');
+      if ((weeklyActive || opts.restore_risk_tier === true) && !text) {
+        throw new Error('review-note-required');
+      }
+      this.manual_halt = false;
+      this.daily_halt_until = 0;
+      this.weekly_halt = false;
+      this.weekly_halt_at = 0;
+      this.consecutive_cooldown_until = 0;
+      this.consecutive_floor = stamp;
+      this.resumed_at = stamp;
+      this.trigger_reasons = [];
+      this.halted = false;
+      this.daily_pnl = 0;
+      this.weekly_pnl = 0;
+      this.consecutive_sl = 0;
+      this._last_daily_input = 0;
+      this._last_weekly_input = 0;
+      this._last_consecutive_input = 0;
+      if (text) { this.review_note = text; this.reviewed_at = stamp; }
+      if (opts.restore_risk_tier === true) {
+        this.risk_tier = 0;
+        this.last_risk_tier_drop_at = 0;
+      }
+      return {
+        resumed_at: stamp, review_note_recorded: !!text, risk_tier: this.risk_tier,
+        effective_risk_pct: this.effective_risk_pct,
+        risk_tier_restored: opts.restore_risk_tier === true,
+      };
+    }
+  }
+
+  NBX.RiskEngine = RiskEngine;
+  NBX.RISK_TIER_MULTIPLIERS = RISK_TIER_MULTIPLIERS;
+  NBX.RISK_POLICY_VERSION = RISK_POLICY_VERSION;
+
   /* ----------------------------------------------------------
    * 4. Standalone Risk & Paper Broker Engine (ADR-0008/0009)
    * --------------------------------------------------------- */
@@ -780,12 +955,242 @@
     /** Betas for markets the exchange has closed, e.g. new Set(['DOGEIRT']). */
     closedMarkets: new Set(),
     /** Risk limits, identical to `risk_engine.RiskConfig` defaults. */
-    cfg: Object.assign({}, RISK_DEFAULTS),
+    cfg: Object.assign({}, RISK_DEFAULTS, {
+      daily_loss_pct: 3.0, weekly_loss_pct: 6.0, consecutive_sl: 3,
+    }),
+    risk: new RiskEngine({
+      equity: PAPER_START_EQUITY, risk_pct: 0.75,
+      daily_loss_pct: 3.0, weekly_loss_pct: 6.0, consecutive_sl: 3,
+    }),
+    /** Portion-level exits are retained for the same daily/weekly accounting
+     * as the server.  A position snapshot alone cannot represent TP1/partial. */
+    riskEvents: [],
+    resumeBaselines: {},
+    resumeBaselineAt: 0,
+    resumeBaselineMigrated: false,
     quoteRate,
-    halt() { this.halted = true; return this.getMetrics(); },
-    resume() { this.halted = false; return this.getMetrics(); },
+    halt() {
+      this.halted = true;
+      this.risk.manual_halt = true;
+      this.risk.halted = true;
+      if (!this.risk.trigger_reasons.includes('manual-halt')) this.risk.trigger_reasons.push('manual-halt');
+      this.risk.trigger_reasons.sort();
+      this.save();
+      return this.getMetrics();
+    },
+    resume(note = '', options = {}, now) {
+      const stamp = now == null ? Date.now() / 1000 : +now;
+      this.risk.resume(note, options || {}, stamp);
+      this.halted = false;
+      this.captureResumeBaseline(stamp);
+      this.save();
+      return this.getMetrics();
+    },
 
     _open() { return this.positions.filter((p) => p.state !== 'CLOSED'); },
+
+    save() {
+      const riskFields = [
+        'daily_pnl', 'weekly_pnl', 'consecutive_sl', 'trigger_reasons', 'halted',
+        'resumed_at', 'manual_halt', 'daily_halt_until', 'weekly_halt', 'weekly_halt_at',
+        'consecutive_cooldown_until', 'consecutive_floor', 'last_risk_tier_drop_at',
+        'risk_tier', 'review_note', 'reviewed_at', '_last_daily_input',
+        '_last_weekly_input', '_last_consecutive_input',
+      ];
+      const risk = {};
+      for (const key of riskFields) risk[key] = this.risk[key];
+      try {
+        localStorage.setItem('nbx_paper_state_v1', JSON.stringify({
+          start_equity: this.start_equity, equity: this.equity, cash: this.cash,
+          openHeat: this.openHeat, dailyPnl: this.dailyPnl, halted: this.halted,
+          positions: this.positions, closed: this.closed, riskEvents: this.riskEvents,
+          resumeBaselines: this.resumeBaselines, resumeBaselineAt: this.resumeBaselineAt,
+          resumeBaselineMigrated: this.resumeBaselineMigrated,
+          cfg: this.cfg, risk,
+        }));
+        return true;
+      } catch (_) { return false; }
+    },
+
+    load() {
+      try {
+        const raw = localStorage.getItem('nbx_paper_state_v1');
+        if (!raw) return false;
+        const value = JSON.parse(raw);
+        if (!value || !Array.isArray(value.positions) || !Array.isArray(value.closed)) return false;
+        this.start_equity = +value.start_equity || PAPER_START_EQUITY;
+        this.equity = +value.equity || this.start_equity;
+        this.cash = +value.cash || 0;
+        this.openHeat = +value.openHeat || 0;
+        this.dailyPnl = +value.dailyPnl || 0;
+        this.halted = !!value.halted;
+        this.positions = value.positions;
+        const byId = new Map(this.positions.map((p) => [p.id, p]));
+        this.closed = value.closed.map((p) => byId.get(p.id) || p);
+        this.riskEvents = Array.isArray(value.riskEvents) ? value.riskEvents : this.closed
+          .filter((p) => p.state === 'CLOSED' && Number.isFinite(+(p.realized_pnl || 0)))
+          .map((p) => ({
+            ts: +(p.closed_at || p.opened_at || 0), kind: 'close', position_id: p.id,
+            qty: +p.filled_qty || +p.qty || +p.requested_qty || 0,
+            pnl: +(p.realized_pnl || 0), reason: p.close_reason || 'legacy-close',
+            clientOrderId: p.client_order_id,
+          }));
+        this.resumeBaselines = value.resumeBaselines && typeof value.resumeBaselines === 'object'
+          ? value.resumeBaselines : {};
+        this.resumeBaselineAt = +value.resumeBaselineAt || 0;
+        this.resumeBaselineMigrated = !!value.resumeBaselineMigrated;
+        this.cfg = Object.assign({}, this.cfg, value.cfg || {});
+        const savedRisk = value.risk || {};
+        this.risk = new RiskEngine({
+          equity: this.equity, risk_pct: this.cfg.risk_pct,
+          daily_loss_pct: this.cfg.daily_loss_pct, weekly_loss_pct: this.cfg.weekly_loss_pct,
+          consecutive_sl: this.cfg.consecutive_sl,
+        });
+        for (const key of Object.keys(savedRisk)) {
+          if (key in this.risk && savedRisk[key] != null) this.risk[key] = savedRisk[key];
+        }
+        this.risk.trigger_reasons = Array.isArray(this.risk.trigger_reasons)
+          ? this.risk.trigger_reasons : [];
+        this.risk.open_heat = this.openHeat;
+        return true;
+      } catch (_) { return false; }
+    },
+
+    _syncRiskConfig() {
+      this.risk.cfg.equity = this.equity;
+      this.risk.cfg.risk_pct = +(this.cfg.risk_pct == null ? 0.75 : this.cfg.risk_pct);
+      this.risk.cfg.daily_loss_pct = +(this.cfg.daily_loss_pct == null ? 3 : this.cfg.daily_loss_pct);
+      this.risk.cfg.weekly_loss_pct = +(this.cfg.weekly_loss_pct == null ? 6 : this.cfg.weekly_loss_pct);
+      this.risk.cfg.consecutive_sl = Math.trunc(+(this.cfg.consecutive_sl == null ? 3 : this.cfg.consecutive_sl));
+      this.risk.open_heat = this.openHeat;
+    },
+
+    _positionUnrealized(pos, mark) {
+      if (!pos || pos.state === 'CLOSED' || !(+(pos.filled_qty || 0) > 0)) return null;
+      const rate = +(pos.quote_usd || 0) > 0 ? +pos.quote_usd : 1;
+      const qty = +pos.filled_qty;
+      const px = +(mark || pos.last_price || pos.entry_price || 0);
+      let cost = +(pos.size_usd || 0);
+      if (!(cost > 0) && +(pos.size_quote || 0) > 0) cost = +pos.size_quote / rate;
+      if (!(cost > 0)) cost = +pos.entry_price * qty / rate;
+      if (!(rate > 0) || !(px > 0) || !(cost > 0)) return null;
+      const value = qty * px / rate;
+      const pnl = pos.side === 'sell' ? cost - value : value - cost;
+      return Number.isFinite(pnl) ? pnl : null;
+    },
+
+    _rawUnrealized() {
+      return this._open().reduce((sum, p) => {
+        const pnl = this._positionUnrealized(p, p.last_price || p.entry_price);
+        return sum + (pnl == null ? 0 : pnl);
+      }, 0);
+    },
+
+    _baselineFor(pos) {
+      if (!(this.risk.resumed_at > 0)) return null;
+      const value = this.resumeBaselines[pos.id];
+      if (!value) return null;
+      const pnl = +value.pnl_usd, qty = +value.filled_qty;
+      return Number.isFinite(pnl) && Number.isFinite(qty) && qty > 0 ? [pnl, qty] : null;
+    },
+
+    _remainingBaseline(pos) {
+      const value = this._baselineFor(pos);
+      if (!value) return null;
+      const ratio = Math.min(1, Math.max(0, +pos.filled_qty / value[1]));
+      return [value[0] * ratio, value[1]];
+    },
+
+    _riskUnrealized() {
+      return this._open().reduce((sum, p) => {
+        const raw = this._positionUnrealized(p, p.last_price || p.entry_price);
+        if (raw == null) return sum;
+        const baseline = this._remainingBaseline(p);
+        return sum + (baseline ? raw - baseline[0] : raw);
+      }, 0);
+    },
+
+    captureResumeBaseline(now, migrate = false) {
+      const floor = this.risk.resumed_at;
+      this.resumeBaselineAt = now;
+      this.resumeBaselineMigrated = !!migrate;
+      this.resumeBaselines = {};
+      for (const p of this._open()) {
+        if (migrate && floor > 0 && +(p.opened_at || 0) >= floor) continue;
+        const pnl = this._positionUnrealized(p, p.last_price || p.entry_price);
+        if (pnl != null) this.resumeBaselines[p.id] = { pnl_usd: pnl, filled_qty: +p.filled_qty };
+      }
+    },
+
+    _ensureResumeBaseline(now) {
+      if (this.risk.resumed_at > 0 && this.resumeBaselineAt !== this.risk.resumed_at) {
+        this.captureResumeBaseline(this.risk.resumed_at, true);
+      }
+    },
+
+    _riskExitPnl(pos, qty, pnl) {
+      const baseline = this._baselineFor(pos);
+      if (!baseline || !(qty > 0)) return [pnl, 0];
+      const allocated = baseline[0] * Math.min(1, qty / baseline[1]);
+      return [pnl - allocated, allocated];
+    },
+
+    _eventRiskPnl(event) {
+      const raw = +(event.pnl || 0);
+      if (!(this.risk.resumed_at > 0)) return raw;
+      if (event.risk_pnl != null && Number.isFinite(+event.risk_pnl)) return +event.risk_pnl;
+      const pos = [...this.positions, ...this.closed].find((p) => p.id === event.position_id
+        || (event.clientOrderId && p.client_order_id === event.clientOrderId));
+      if (!pos) return raw;
+      const baseline = this._baselineFor(pos);
+      return baseline ? raw - baseline[0] * Math.min(1, +event.qty / baseline[1]) : raw;
+    },
+
+    refreshRiskTriggers(now) {
+      const stamp = now == null ? Date.now() / 1000 : +now;
+      this._syncRiskConfig();
+      this._ensureResumeBaseline(stamp);
+      const date = new Date(stamp * 1000);
+      const dayStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 1000;
+      const weekStart = dayStart - ((date.getUTCDay() + 6) % 7) * 86400;
+      const floor = this.risk.resumed_at || 0;
+      const dailyStart = Math.max(dayStart, floor), weeklyStart = Math.max(weekStart, floor);
+      let dailyRaw = 0, weeklyRaw = 0, dailyRisk = 0, weeklyRisk = 0;
+      for (const event of this.riskEvents || []) {
+        const ts = +event.ts, raw = +(event.pnl || 0), risk = this._eventRiskPnl(event);
+        if (ts >= dailyStart) { dailyRaw += raw; dailyRisk += risk; }
+        if (ts >= weeklyStart) { weeklyRaw += raw; weeklyRisk += risk; }
+      }
+      const rawUnrealized = this._rawUnrealized(), riskUnrealized = this._riskUnrealized();
+      const equity = Math.max(+this.equity || 0, 1e-9);
+      const dailyPct = (dailyRisk + riskUnrealized) / equity * 100;
+      const weeklyPct = (weeklyRisk + riskUnrealized) / equity * 100;
+      const cooldownActive = this.risk.consecutive_cooldown_until > stamp;
+      let closed = this.positions.filter((p) => p.state === 'CLOSED' && +p.closed_at >= floor)
+        .sort((a, b) => +a.closed_at - +b.closed_at);
+      if (!cooldownActive && this.risk.consecutive_floor > floor) {
+        closed = closed.filter((p) => +p.closed_at > this.risk.consecutive_floor);
+      }
+      let streak = 0;
+      for (const p of closed) streak = p.close_reason === 'sl-hit' ? streak + 1 : 0;
+      this.risk.triggers(dailyPct, weeklyPct, streak, stamp);
+      if (this.halted && !this.risk.manual_halt && !this.risk.trigger_reasons.length) {
+        this.risk.manual_halt = true;
+        this.risk._sync_halt(stamp);
+      }
+      this.dailyPnl = this.risk.daily_pnl;
+      this.lastRiskState = {
+        daily_pnl_pct: dailyPct, weekly_pnl_pct: weeklyPct,
+        realized_daily_pnl_usd: dailyRaw, realized_weekly_pnl_usd: weeklyRaw,
+        risk_realized_daily_pnl_usd: dailyRisk, risk_realized_weekly_pnl_usd: weeklyRisk,
+        unrealized_pnl_usd: rawUnrealized, risk_unrealized_pnl_usd: riskUnrealized,
+        consecutive_sl: streak, reasons: this.risk.trigger_reasons.slice(),
+        risk_tier: this.risk.risk_tier, effective_risk_pct: this.risk.effective_risk_pct,
+        resume_baseline_at: this.resumeBaselineAt,
+      };
+      this.save();
+      return this.lastRiskState;
+    },
 
     _markEquity() {
       const openVal = this._open().reduce((a, p) => {
@@ -889,6 +1294,7 @@
       const notionalUsd = notionalQuote / rate;
       const feeUsd = notionalQuote * PAPER_FEE_PCT / rate;
       const riskUsd = Math.abs(px - stop) * qty / rate;
+      this._syncRiskConfig();
       const pf = preflight({
         equity: this.equity, cash: this.cash,
         open_heat: this.openHeat, open_positions: this._open().length,
@@ -896,8 +1302,8 @@
         max_heat_pct: this.cfg.max_heat_pct,
         min_cash_pct: this.cfg.min_cash_pct,
         max_single_asset_pct: this.cfg.max_single_asset_pct,
-        risk_pct_cap: this.cfg.risk_pct,
-        halted: !!this.halted,
+        risk_pct_cap: this.risk.effective_risk_pct,
+        halted: !!(this.halted || this.risk.halted),
         notional_usd: notionalUsd, fee_usd: feeUsd, risk_usd: riskUsd,
         min_notional_usd: Units.minNotionalUsd(sym, rate),
         market_closed: this.closedMarkets.has(sym),
@@ -916,6 +1322,7 @@
       }
       if (!+(payload.qty || 0)) return { ok: false, error: 'qty is required' };
 
+      this.refreshRiskTriggers();
       const pf = this.preflightOrder(payload);
       if (pf.error) {
         return { ok: false, error: pf.error, blocked_by: pf.blocked_by, message: pf.message, projection: null };
@@ -966,7 +1373,9 @@
       this.positions.unshift(pos);
       this.cash -= pf.notional_usd + pf.projected.fee_usd;
       this.openHeat = +(this.openHeat + pf.projected.risk_pct).toFixed(4);
+      this.risk.open_heat = this.openHeat;
       this._markEquity();
+      this.save();
       return { ok: true, position: pos, projection: pf.projected, metrics: this.getMetrics() };
     },
 
@@ -976,20 +1385,35 @@
       const px = Units.roundPrice(+(exitPrice || pos.last_price || 0), pos.symbol);
       if (!(px > 0)) return { ok: false, error: 'exit price is required' };
       const rate = pos.quote_usd > 0 ? pos.quote_usd : 1;
-      const outQuote = px * pos.filled_qty;
+      const soldQty = +pos.filled_qty;
+      const outQuote = px * soldQty;
       const feeQuote = outQuote * PAPER_FEE_PCT;
       const pnl = (outQuote - pos.size_quote) / rate - feeQuote / rate;
+      const now = Date.now() / 1000;
+      const riskPnl = this._riskExitPnl(pos, soldQty, pnl);
+      this.riskEvents.push({
+        ts: now, kind: 'close', position_id: pos.id, qty: soldQty,
+        pnl, risk_pnl: riskPnl[0], risk_resume_baseline_pnl: riskPnl[1],
+        clientOrderId: pos.client_order_id, reason: 'manual',
+      });
       this.cash += pos.size_usd || (pos.size_quote / rate);
       this.cash += pnl;
       pos.realized_pnl = pnl;
       pos.state = 'CLOSED';
       pos.last_price = px;
+      pos.closed_at = now;
+      pos.close_reason = 'manual';
       this.closed.unshift(pos);
       this.openHeat = Math.max(0, +(this.openHeat - (pos.risk_pct || 0)).toFixed(4));
+      this.risk.open_heat = this.openHeat;
       this._markEquity();
+      this.refreshRiskTriggers(now);
       return { ok: true, position: pos, metrics: this.getMetrics() };
     },
   };
+  // Restore only the offline ledger.  Server mode never reads or writes this
+  // browser-local state; storage denial simply leaves the in-memory book.
+  NBX.Paper.load();
 
   /* ----------------------------------------------------------
    * 5. Standalone Walk-Forward Backtest & Grid Engine (ADR-0009)
@@ -999,7 +1423,7 @@
       const initEq = +(cfg.initial_equity || cfg.equity || 50000);
       let equity = initEq;
       let cash = initEq;
-      const riskPct = +(cfg.risk_pct || 0.75);
+      const baseRiskPct = +(cfg.risk_pct || 0.75);
       const stopK = +(cfg.atr_stop_k || 2.0);
       const maxOpen = +(cfg.max_concurrent || 5);
       const maxSingleAssetPct = +(cfg.max_single_asset_pct == null ? 25 : cfg.max_single_asset_pct);
@@ -1024,27 +1448,67 @@
       const dailyLossLimit = Math.abs(+(cfg.daily_loss_halt_pct == null ? 3 : cfg.daily_loss_halt_pct));
       const weeklyLossLimit = Math.abs(+(cfg.weekly_loss_halt_pct == null ? 6 : cfg.weekly_loss_halt_pct));
       const consecutiveLimit = Math.max(1, Math.floor(+(cfg.consecutive_sl_halt == null ? 3 : cfg.consecutive_sl_halt)));
+      const riskEngine = new RiskEngine({
+        equity: initEq, risk_pct: baseRiskPct, daily_loss_pct: dailyLossLimit,
+        weekly_loss_pct: weeklyLossLimit, consecutive_sl: consecutiveLimit,
+      });
+      const riskEvents = [];
       let triggerHalted = false;
       const triggerReasons = new Set();
       let triggerDay = null, triggerWeek = null;
       let triggerDaily = 0, triggerWeekly = 0, triggerConsecutive = 0;
+      let triggerUnrealized = 0, tradeSeq = 0, lastRiskEvidence = {};
 
-      const noteClosed = (tr, candle) => {
-        if (!riskTriggersEnabled) return;
-        const stamp = new Date(candle.t * 1000);
-        const day = stamp.toISOString().slice(0, 10);
-        const week = Date.UTC(stamp.getUTCFullYear(), stamp.getUTCMonth(), stamp.getUTCDate())
-          - ((stamp.getUTCDay() + 6) % 7) * 86400000;
-        if (day !== triggerDay) { triggerDay = day; triggerDaily = 0; }
-        if (week !== triggerWeek) { triggerWeek = week; triggerWeekly = 0; }
-        const pnlPct = tr.realized_pnl / Math.max(equity, 1e-9) * 100;
-        triggerDaily += pnlPct;
-        triggerWeekly += pnlPct;
-        triggerConsecutive = tr.reason === 'sl' || tr.reason === 'sl-ambiguous' ? triggerConsecutive + 1 : 0;
-        if (triggerDaily <= -dailyLossLimit) triggerReasons.add('daily-loss-halt');
-        if (triggerWeekly <= -weeklyLossLimit) triggerReasons.add('weekly-loss-halt');
-        if (triggerConsecutive >= consecutiveLimit) triggerReasons.add('consecutive-stop-halt');
-        if (triggerReasons.size) triggerHalted = true;
+      const positionUnrealized = (tr, mark) => {
+        if (!(tr.qty > 0) || !(tr.entry > 0) || !(mark > 0)) return null;
+        const pnl = (mark - tr.entry) * tr.qty - tr.entry * tr.qty * feePct;
+        return Number.isFinite(pnl) ? pnl : null;
+      };
+      const rawUnrealized = (mark) => openPos.reduce((sum, tr) => {
+        const pnl = positionUnrealized(tr, mark);
+        return sum + (pnl == null ? 0 : pnl);
+      }, 0);
+      const eventRiskPnl = (event) => event.risk_pnl == null ? +(event.pnl || 0) : +event.risk_pnl;
+      const refreshRisk = (stamp, mark, currentEquity) => {
+        if (!riskTriggersEnabled) {
+          triggerHalted = false; triggerReasons.clear();
+          return;
+        }
+        const date = new Date(stamp * 1000);
+        const dayStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 1000;
+        const weekStart = dayStart - ((date.getUTCDay() + 6) % 7) * 86400;
+        const floor = riskEngine.resumed_at || 0;
+        const dailyStart = Math.max(dayStart, floor), weeklyStart = Math.max(weekStart, floor);
+        let dailyRaw = 0, weeklyRaw = 0, dailyRisk = 0, weeklyRisk = 0;
+        for (const event of riskEvents) {
+          const ts = +event.ts, raw = +(event.pnl || 0), risk = eventRiskPnl(event);
+          if (ts >= dailyStart) { dailyRaw += raw; dailyRisk += risk; }
+          if (ts >= weeklyStart) { weeklyRaw += raw; weeklyRisk += risk; }
+        }
+        const rawUPnl = rawUnrealized(mark), riskUPnl = rawUPnl;
+        const dailyPct = (dailyRisk + riskUPnl) / Math.max(currentEquity, 1e-9) * 100;
+        const weeklyPct = (weeklyRisk + riskUPnl) / Math.max(currentEquity, 1e-9) * 100;
+        const cooldownActive = riskEngine.consecutive_cooldown_until > stamp;
+        let closedForStreak = closed.filter((tr) => tr.exit_t != null && +tr.exit_t >= floor);
+        if (!cooldownActive && riskEngine.consecutive_floor > floor) {
+          closedForStreak = closedForStreak.filter((tr) => +tr.exit_t > riskEngine.consecutive_floor);
+        }
+        closedForStreak.sort((a, b) => +a.exit_t - +b.exit_t);
+        let streak = 0;
+        for (const tr of closedForStreak) streak = tr.reason === 'sl' || tr.reason === 'sl-ambiguous' ? streak + 1 : 0;
+        const thresholdReasons = riskEngine.triggers(dailyPct, weeklyPct, streak, stamp);
+        triggerHalted = riskEngine.halted;
+        triggerReasons.clear();
+        for (const reason of riskEngine.trigger_reasons) triggerReasons.add(reason);
+        triggerDay = date.toISOString().slice(0, 10);
+        triggerWeek = `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`;
+        triggerDaily = dailyPct; triggerWeekly = weeklyPct;
+        triggerConsecutive = streak; triggerUnrealized = riskUPnl;
+        lastRiskEvidence = {
+          realized_daily_pnl_usd: dailyRaw, realized_weekly_pnl_usd: weeklyRaw,
+          unrealized_pnl_usd: rawUPnl, risk_unrealized_pnl_usd: riskUPnl,
+          threshold_reasons: thresholdReasons,
+        };
       };
 
       const closePart = (tr, candle, rawPrice, fraction, reason, markAmbiguous = false) => {
@@ -1054,6 +1518,12 @@
         const notionalIn = tr.entry * qty;
         const notionalOut = fill * qty;
         const pnl = notionalOut - notionalIn - (notionalIn + notionalOut) * feePct;
+        const fullExit = tr.qty - qty <= 1e-12;
+        if (!tr.id) tr.id = `trade-${candle.t}-${tradeSeq++}`;
+        riskEvents.push({
+          ts: candle.t, kind: reason === 'tp1' ? 'tp1' : fullExit ? 'close' : 'partial',
+          position_id: tr.id, qty, pnl, risk_pnl: pnl, reason,
+        });
         tr.realized_pnl = (tr.realized_pnl || 0) + pnl;
         tr.qty -= qty;
         tr.exit = fill;
@@ -1061,13 +1531,12 @@
         tr.reason = reason;
         tr.ambiguous = tr.ambiguous || markAmbiguous;
         cash += notionalOut * (1 - feePct);
-        if (tr.qty <= 1e-12) {
+        if (fullExit) {
           tr.qty = 0;
           tr.r_multiple = tr.risk_amount > 0 ? tr.realized_pnl / tr.risk_amount : 0;
           const index = openPos.indexOf(tr);
           if (index >= 0) openPos.splice(index, 1);
           closed.push(tr);
-          noteClosed(tr, candle);
           if (tr.ambiguous) ambiguous += 1;
         }
       };
@@ -1093,7 +1562,7 @@
             if (hitTp) {
               closePart(tr, c, tr.tp1, 0.5, 'tp1');
               tr.tp1_done = true;
-              tr.stop = tr.entry;
+              tr.stop = tr.entry * (1 + feePct);
               if (c.l <= tr.stop) {
                 // TP1 and the new stop are both inside this candle. Assuming
                 // the low came first is favourable and unknowable.
@@ -1115,6 +1584,10 @@
           }
         }
 
+        // Evaluate the post-exit book before admitting this candle's entry.
+        equity = cash + openPos.reduce((sum, tr) => sum + c.c * tr.qty, 0);
+        refreshRisk(c.t, c.c, equity);
+
         // This engine evaluates one symbol per run. Repeated LONG labels must
         // not open independent positions in that same symbol.
         if (sig && sig.direction === 'LONG' && !triggerHalted && openPos.length === 0 && openPos.length < maxOpen) {
@@ -1124,7 +1597,8 @@
           const stopDist = entry - stop;
           const tp1 = entry + tp1R * stopDist;
           const tp2 = entry + tp2R * stopDist;
-          const riskAmt = (equity * riskPct) / 100;
+          const effectiveRiskPct = riskTriggersEnabled ? riskEngine.effective_risk_pct : baseRiskPct;
+          const riskAmt = (equity * effectiveRiskPct) / 100;
           const riskQty = stopDist > 0 ? riskAmt / stopDist : 0;
           const capQty = stopDist > 0 ? (equity * maxSingleAssetPct / 100) / entry : 0;
           const qty = Math.min(riskQty, capQty);
@@ -1132,6 +1606,7 @@
           if (qty > 0 && cost < cash) {
             cash -= cost;
             openPos.push({
+              id: `trade-${c.t}-${tradeSeq++}`,
               side: 'buy', entry_t: c.t, entry: entry * (1 + slip), stop, tp1, tp2,
               qty, initial_qty: qty, risk_amount: stopDist * qty,
               realized_pnl: 0, tp1_done: false, ambiguous: false,
@@ -1147,6 +1622,8 @@
       if (candles.length) {
         const lastC = candles[candles.length - 1];
         while (openPos.length) closePart(openPos[openPos.length - 1], lastC, lastC.c, 1, 'eod');
+        equity = cash;
+        refreshRisk(lastC.t, lastC.c, equity);
       }
 
       // Keep every intrawindow point for chained MDD; truncate only the final
@@ -1188,17 +1665,30 @@
         ambiguous_exits: ambiguous,
         risk_triggers: {
           enabled: riskTriggersEnabled,
+          policy_version: RISK_POLICY_VERSION,
           halted: triggerHalted,
           reasons: Array.from(triggerReasons).sort(),
+          threshold_reasons: lastRiskEvidence.threshold_reasons || [],
+          latched_reasons: Array.from(triggerReasons).sort(),
           daily_pnl_pct: +triggerDaily.toFixed(6),
           weekly_pnl_pct: +triggerWeekly.toFixed(6),
           consecutive_sl: triggerConsecutive,
+          unrealized_pnl_usd: +(lastRiskEvidence.unrealized_pnl_usd || 0).toFixed(6),
+          risk_unrealized_pnl_usd: +(lastRiskEvidence.risk_unrealized_pnl_usd || 0).toFixed(6),
+          realized_daily_pnl_usd: +(lastRiskEvidence.realized_daily_pnl_usd || 0).toFixed(6),
+          realized_weekly_pnl_usd: +(lastRiskEvidence.realized_weekly_pnl_usd || 0).toFixed(6),
+          daily_halt_until: riskEngine.daily_halt_until,
+          weekly_halt: riskEngine.weekly_halt,
+          consecutive_cooldown_until: riskEngine.consecutive_cooldown_until,
+          risk_tier: riskEngine.risk_tier,
+          effective_risk_pct: riskEngine.effective_risk_pct,
+          resumed_at: riskEngine.resumed_at,
           limits: {
             daily_loss_pct: dailyLossLimit,
             weekly_loss_pct: weeklyLossLimit,
             consecutive_sl: consecutiveLimit,
           },
-          basis: 'realized-pnl-over-last-marked-equity',
+          basis: 'retained-exit-events+last-mark-unrealized-pnl',
         },
         equity_curve: equityCurve,
         sample_trades: closed.slice(-8).map((t) => ({
@@ -1342,7 +1832,9 @@
       };
       const dataShort = windows.length < 3 || totalTrades < 30;
       const wouldBe = dataShort ? 'INSUFFICIENT_DATA' : (Object.values(checks).every((c) => c.pass) ? 'PASS' : 'FAIL');
-      const hash = hashSeed(JSON.stringify({ symbol, tf, cfg })).toString(16).slice(0, 8);
+      const hash = hashSeed(JSON.stringify({
+        symbol, tf, cfg, risk_policy_version: RISK_POLICY_VERSION,
+      })).toString(16).slice(0, 8);
 
       return {
         config_hash: hash,
@@ -1615,13 +2107,21 @@
       }
       // A failed server read is not permission to substitute a browser account.
       if (!this.standaloneMobile) return null;
+      NBX.Paper.refreshRiskTriggers();
       return {
         source: 'browser-local', received_at: Date.now(),
         equity: NBX.Paper.equity,
         openHeat: NBX.Paper.openHeat,
         dailyPnl: NBX.Paper.dailyPnl,
-        halted: NBX.Paper.halted,
-        caps: { riskPct: 0.75, maxConcurrent: 5, maxSingleAssetPct: 25, maxHeatPct: 6, minCashPct: 10 },
+        halted: !!(NBX.Paper.halted || NBX.Paper.risk.halted),
+        weeklyHalt: NBX.Paper.risk.weekly_halt,
+        triggerReasons: NBX.Paper.risk.trigger_reasons.slice(),
+        riskTier: NBX.Paper.risk.risk_tier,
+        effectiveRiskPct: NBX.Paper.risk.effective_risk_pct,
+        riskPolicyVersion: RISK_POLICY_VERSION,
+        resumeBaselineAt: NBX.Paper.resumeBaselineAt,
+        resumeBaselineMigrated: NBX.Paper.resumeBaselineMigrated,
+        caps: { riskPct: NBX.Paper.risk.effective_risk_pct, maxConcurrent: 5, maxSingleAssetPct: 25, maxHeatPct: 6, minCashPct: 10 },
       };
     }
 
@@ -1751,27 +2251,46 @@
       } catch (_) { return unknown; }
     }
 
-    async _postPaperControl(arm) {
+    async _postPaperControl(arm, options={}) {
       const unknown={ok:false,halted:null,outcome_unknown:true,error:'paper-control-outcome-unknown'};
       if(this.standaloneMobile){
         try{
           const method=arm?'halt':'resume';
           if(!NBX.Paper || typeof NBX.Paper[method]!=='function') return {ok:false,halted:null,error:'local-control-unavailable'};
-          NBX.Paper[method]();
-          return NBX.Paper.halted===arm ? {ok:true,halted:arm,standalone:true} : unknown;
-        }catch(_){return unknown;}
+          // Local resume uses the same reviewed-resume policy as the server;
+          // callers can supply a note explicitly, while a manual local halt
+          // still resumes with the existing no-note behavior.
+          if (arm) NBX.Paper.halt();
+          else NBX.Paper.resume(options.review_note || '', {
+            restore_risk_tier: options.restore_risk_tier === true,
+          });
+          return (NBX.Paper.halted || NBX.Paper.risk.halted)===arm
+            ? {ok:true,halted:arm,standalone:true} : unknown;
+        }catch(error){
+          if(!arm && error && error.message==='review-note-required') {
+            return {ok:false,halted:null,error:'review-note-required'};
+          }
+          return unknown;
+        }
       }
       try{
-        const res=await fetch(cfg.pythonApi+(arm?'/paper/halt':'/paper/resume'),{method:'POST',headers:this._authHeaders()});
+        const res=await fetch(cfg.pythonApi+(arm?'/paper/halt':'/paper/resume'),{
+          method:'POST',headers:this._authHeaders(),body:JSON.stringify(options||{}),
+        });
         if(res.status===401 || res.status===403) return {ok:false,halted:null,auth_error:true,error:'auth-required'};
         let r;try{r=await res.json();}catch(_){return unknown;}
-        if(!res.ok) return unknown;
-        if(r && r.ok===false && !r.outcome_unknown && !r.network_error) return {ok:false,halted:null,error:'server-declined'};
+        if(!res.ok){
+          // A named 400 policy refusal is actionable; upstream 5xx and malformed
+          // responses remain unknown, never a manufactured final state.
+          if(res.status===400 && r && (r.error||r.detail)) return {ok:false,halted:null,error:(r.error||r.detail),status:res.status};
+          return unknown;
+        }
+        if(r && r.ok===false && !r.outcome_unknown && !r.network_error) return {ok:false,halted:null,error:(r.error||'server-declined')};
         if(!r || r.error || r.outcome_unknown || r.network_error || r.halted!==arm) return unknown;
         return Object.assign({},r,{ok:true});
       }catch(_){return unknown;}
     }
-    async postResume(){return this._postPaperControl(false);}
+    async postResume(options={}){return this._postPaperControl(false,options||{});}
     async postHalt(flat){
       if(flat) return {ok:false,halted:null,error:'flatten-unsupported'};
       return this._postPaperControl(true);

@@ -204,6 +204,14 @@ class PaperBroker:
         #: zero" is a fact the person holding the account must be told, not a
         #: line in a logfile nobody reads.
         self.state_recovery: dict | None = None
+        #: Reviewed-resume PnL baselines, keyed by position id.  A resume is a
+        #: new risk window, not a claim that an already-losing open leg became
+        #: profitable.  Keep the raw mark-to-cost PnL and the quantity it was
+        #: measured on so later partial exits can subtract only the pre-resume
+        #: portion.  The map outlives CLOSED positions for exit-event accounting.
+        self.risk_resume_baselines: dict[str, dict[str, float]] = {}
+        self.risk_resume_baseline_at: float = 0.0
+        self.risk_resume_baseline_migrated: bool = False
         self.load()
 
     def _sync_open_heat(self) -> float:
@@ -233,56 +241,333 @@ class PaperBroker:
         self.risk.open_heat = round(total, 6)
         return self.risk.open_heat
 
-    def refresh_risk_triggers(self, now_ts: float | None = None) -> dict[str, Any]:
-        """Apply daily/weekly/consecutive-stop gates to the next new order.
+    def _position_unrealized_pnl_usd(self, pos: Position) -> float | None:
+        """Mark one open leg against its remaining cost basis, without I/O.
 
-        Realised PnL comes from exit events (including TP1 and partial exits),
-        while the stop streak comes from fully closed positions. Amounts are USD
-        and are divided by current equity to produce the percentages consumed by
-        ``RiskEngine.triggers``. This function never closes or opens a position.
+        ``size_usd`` is the remaining proportional cost basis after TP1/partial
+        exits; older rows fall back to their stored quote/notional.  The result
+        is gross of entry and exit fees, just like the price component of the
+        existing exit-event metrics.  ``None`` means that a malformed legacy
+        row cannot be valued; it is not silently treated as a zero-PnL leg.
         """
-        now = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, UTC)
+        if pos.state == "CLOSED" or float(pos.filled_qty or 0.0) <= 0:
+            return None
+        try:
+            rate = float(self._pos_rate(pos))
+            qty = float(pos.filled_qty)
+            mark = float(pos.last_price or pos.entry_price)
+            cost = float(pos.size_usd or 0.0)
+            if cost <= 0 and float(pos.size_quote or 0.0) > 0 and rate > 0:
+                cost = float(pos.size_quote) / rate
+            if cost <= 0:
+                cost = float(pos.entry_price) * qty / rate if rate > 0 else 0.0
+            if rate <= 0 or mark <= 0 or cost <= 0:
+                return None
+            market_value = qty * mark / rate
+            pnl = market_value - cost if pos.side != "sell" else cost - market_value
+            return pnl if math.isfinite(pnl) else None
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            # A malformed legacy row must not crash a risk refresh.  The
+            # normal execution path always has the fields used above.
+            return None
+
+    def _unrealized_pnl_usd(self) -> float:
+        """Sum the raw, last-observed open-leg marks without making I/O."""
+        total = 0.0
+        for pos in self.positions.values():
+            pnl = self._position_unrealized_pnl_usd(pos)
+            if pnl is not None:
+                total += pnl
+        return total
+
+    def capture_resume_baseline(self, now_ts: float | None = None, *,
+                                migrate: bool = False) -> None:
+        """Snapshot each open leg at a reviewed resume.
+
+        The snapshot is deliberately synchronous and uses the same last mark
+        as the trigger refresh.  ``migrate`` is only for an older state file
+        which has a resume floor but no baseline map: positions opened after
+        that floor are new risk-window legs and must not receive a baseline.
+        """
+        floor = float(self.risk.resumed_at or 0.0)
+        now = (floor if floor > 0 else
+               (float(now_ts) if now_ts is not None else time.time()))
+        self.risk_resume_baseline_at = now
+        self.risk_resume_baseline_migrated = bool(migrate)
+        baselines: dict[str, dict[str, float]] = {}
+        for pid, pos in self.positions.items():
+            if pos.state == "CLOSED" or float(pos.filled_qty or 0.0) <= 0:
+                continue
+            # During legacy migration, a leg opened after the resume belongs to
+            # the new window and starts with a zero baseline (no map entry).
+            if migrate and float(pos.opened_at or 0.0) >= floor and floor > 0:
+                continue
+            pnl = self._position_unrealized_pnl_usd(pos)
+            if pnl is None:
+                # Do not invent a zero baseline for an unvaluable leg.  Leaving
+                # it unbaselined makes subsequent risk accounting fail closed
+                # rather than hiding a pre-resume loss.
+                continue
+            baselines[str(pid)] = {
+                "pnl_usd": float(pnl),
+                "filled_qty": float(pos.filled_qty),
+            }
+        self.risk_resume_baselines = baselines
+
+    def _ensure_resume_baseline(self, floor: float, now_ts: float) -> None:
+        """Migrate old resume state once, without re-baselining every scan."""
+        if floor <= 0 or self.risk_resume_baseline_at == floor:
+            return
+        self.capture_resume_baseline(now_ts=floor, migrate=True)
+
+    def _baseline_for_position(self, pos: Position) -> tuple[float, float] | None:
+        """Return ``(raw resume PnL, original resume quantity)`` for a leg."""
+        if float(self.risk.resumed_at or 0.0) <= 0:
+            return None
+        baseline = self.risk_resume_baselines.get(str(pos.id))
+        if not isinstance(baseline, dict):
+            return None
+        try:
+            original_qty = float(baseline["filled_qty"])
+            pnl = float(baseline["pnl_usd"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if original_qty <= 0 or not math.isfinite(original_qty) or not math.isfinite(pnl):
+            return None
+        return pnl, original_qty
+
+    def _remaining_baseline_for_position(self, pos: Position) -> tuple[float, float] | None:
+        baseline = self._baseline_for_position(pos)
+        if baseline is None:
+            return None
+        baseline_pnl, original_qty = baseline
+        # Exits only reduce filled_qty.  Clamp a malformed increase rather than
+        # manufacturing a negative baseline for the remaining leg.
+        ratio = min(1.0, max(0.0, float(pos.filled_qty or 0.0) / original_qty))
+        return baseline_pnl * ratio, original_qty
+
+    def _risk_unrealized_pnl_usd(self) -> float:
+        """Open-leg PnL counted by the post-resume risk window.
+
+        Before a reviewed resume this is the raw mark PnL.  Afterwards each
+        leg contributes its mark change from the persisted resume baseline;
+        positions opened after the resume have no baseline and contribute their
+        full mark PnL.
+        """
+        total = 0.0
+        for pos in self.positions.values():
+            raw = self._position_unrealized_pnl_usd(pos)
+            if raw is None:
+                continue
+            baseline = self._remaining_baseline_for_position(pos)
+            total += raw - baseline[0] if baseline is not None else raw
+        return total
+
+    def _event_position(self, event: OrderEvent) -> Position | None:
+        extra = event.extra if isinstance(event.extra, dict) else {}
+        pid = extra.get("position_id") or extra.get("positionId")
+        if pid and str(pid) in self.positions:
+            return self.positions[str(pid)]
+        client_id = extra.get("clientOrderId")
+        if client_id:
+            return next((p for p in self.positions.values()
+                         if p.client_order_id == client_id), None)
+        return None
+
+    def _event_risk_pnl(self, event: OrderEvent) -> float:
+        """Return exit PnL in the current reviewed-resume risk window.
+
+        New exit events carry ``risk_pnl`` directly.  The fallback also handles
+        older events by allocating the position's baseline by sold quantity;
+        this is what prevents a post-resume partial exit from counting the same
+        pre-resume mark loss twice.
+        """
+        extra = event.extra if isinstance(event.extra, dict) else {}
+        raw = float(extra.get("pnl", 0.0) or 0.0)
+        if float(self.risk.resumed_at or 0.0) <= 0:
+            return raw
+        if "risk_pnl" in extra:
+            try:
+                value = float(extra["risk_pnl"])
+                return value if math.isfinite(value) else raw
+            except (TypeError, ValueError, OverflowError):
+                return raw
+        pos = self._event_position(event)
+        if pos is None:
+            return raw
+        baseline = self._baseline_for_position(pos)
+        if baseline is None:
+            return raw
+        baseline_pnl, original_qty = baseline
+        try:
+            sold_qty = float(event.qty or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return raw
+        if original_qty <= 0 or sold_qty <= 0:
+            return raw
+        allocated = baseline_pnl * min(1.0, sold_qty / original_qty)
+        return raw - allocated
+
+    def _risk_exit_pnl(self, pos: Position, sold_qty: float, pnl: float) -> tuple[float, float]:
+        """Return ``(risk-window exit PnL, allocated resume baseline)``."""
+        baseline = self._baseline_for_position(pos)
+        if baseline is None or sold_qty <= 0:
+            return pnl, 0.0
+        baseline_pnl, original_qty = baseline
+        allocated = baseline_pnl * min(1.0, sold_qty / original_qty)
+        return pnl - allocated, allocated
+
+    def refresh_risk_triggers(self, now_ts: float | None = None) -> dict[str, Any]:
+        """Apply ADR-0008 §2.4 to the next new order.
+
+        Realised PnL comes from retained ``tp1``/``partial``/``close`` events;
+        open legs add their last-observed unrealized PnL.  Daily and weekly
+        amounts are USD divided by current equity.  The stop streak comes from
+        fully closed positions, with a floor that prevents an old stop episode
+        from re-arming itself after its 48-hour cooldown.
+        """
+        control_before = (
+            self.halted, self.risk.halted,
+            tuple(getattr(self.risk, "trigger_reasons", []) or []),
+            float(getattr(self.risk, "daily_halt_until", 0.0) or 0.0),
+            bool(getattr(self.risk, "weekly_halt", False)),
+            float(getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0),
+            int(getattr(self.risk, "risk_tier", 0) or 0),
+            bool(getattr(self.risk, "manual_halt", False)),
+            float(getattr(self.risk, "resumed_at", 0.0) or 0.0),
+            str(getattr(self.risk, "review_note", "") or ""),
+            float(self.risk_resume_baseline_at or 0.0),
+        )
+        now_value = time.time() if now_ts is None else float(now_ts)
+        now = datetime.fromtimestamp(now_value, UTC)
         day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         week_start = day_start - timedelta(days=day_start.weekday())
         realized_kinds = REALIZED_KINDS
         equity = max(float(self.equity), 1e-9)
-        daily_usd = 0.0
-        weekly_usd = 0.0
-        # An operator resume restarts the windows. Without this, the streak was
-        # recomputed from the *whole* history on every scan, so `resume` cleared
-        # the latch and the next scan re-armed it from the same three closed
-        # stops — the kill switch could be pressed but never released.
         floor = float(getattr(self.risk, "resumed_at", 0.0) or 0.0)
+
+        # Compatibility for callers that perform the old manual resume sequence
+        # directly (clear flags + set resumed_at), without calling the new
+        # RiskEngine.resume method.  A genuinely later trigger has a later
+        # timestamp and is not cleared by this migration branch.
+        if floor > 0:
+            daily_started = float(getattr(self.risk, "daily_halt_until", 0.0) or 0.0) - 24 * 3600
+            cooldown_started = float(getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0) - 48 * 3600
+            if daily_started > 0 and floor >= daily_started:
+                self.risk.daily_halt_until = 0.0
+            if cooldown_started > 0 and floor >= cooldown_started:
+                self.risk.consecutive_cooldown_until = 0.0
+            self.risk.consecutive_floor = max(
+                float(getattr(self.risk, "consecutive_floor", 0.0) or 0.0), floor)
+
+        old_reasons = set(getattr(self.risk, "trigger_reasons", []) or [])
+        # Legacy resume callers used to clear only the two public flags and
+        # left ``trigger_reasons=['manual-halt']`` behind.  Treat that explicit
+        # clear as a manual resume, while retaining any independent timed or
+        # weekly latch.  The new HTTP path uses RiskEngine.resume instead.
+        if not self.halted and not self.risk.halted and "manual-halt" in old_reasons:
+            self.risk.manual_halt = False
+            old_reasons.discard("manual-halt")
+            self.risk.trigger_reasons = sorted(old_reasons)
+        if "manual-halt" in old_reasons or ((self.halted or self.risk.halted) and not old_reasons):
+            self.risk.manual_halt = True
+        if "weekly-loss-halt" in old_reasons:
+            self.risk.weekly_halt = True
+
+        # A direct RiskEngine.resume or an old resume caller has no broker
+        # snapshot yet.  Establish it once at the resume floor; thereafter the
+        # persisted per-position map is authoritative, including after restart.
+        self._ensure_resume_baseline(floor, now_value)
+
         day_start_ts = max(day_start.timestamp(), floor)
         week_start_ts = max(week_start.timestamp(), floor)
+        daily_realized_usd = 0.0
+        weekly_realized_usd = 0.0
+        daily_risk_realized_usd = 0.0
+        weekly_risk_realized_usd = 0.0
         for event in self.orders:
             if event.kind not in realized_kinds:
                 continue
             stamp_ts = float(event.ts)
             pnl = float(event.extra.get("pnl", 0.0) or 0.0)
+            risk_pnl = self._event_risk_pnl(event)
             if stamp_ts >= day_start_ts:
-                daily_usd += pnl
+                daily_realized_usd += pnl
+                daily_risk_realized_usd += risk_pnl
             if stamp_ts >= week_start_ts:
-                weekly_usd += pnl
-        closed = sorted(
+                weekly_realized_usd += pnl
+                weekly_risk_realized_usd += risk_pnl
+
+        unrealized_usd = self._unrealized_pnl_usd()
+        risk_unrealized_usd = self._risk_unrealized_pnl_usd()
+        daily_usd = daily_risk_realized_usd + risk_unrealized_usd
+        weekly_usd = weekly_risk_realized_usd + risk_unrealized_usd
+
+        # While a cooldown is active, retain the observed streak for evidence.
+        # Once it expires, exclude the stops that caused that episode so the
+        # same three positions cannot trigger a new 48-hour cooldown forever.
+        closed_since_resume = sorted(
             (p for p in self.positions.values()
              if p.state == "CLOSED" and p.closed_at and float(p.closed_at) >= floor),
             key=lambda p: float(p.closed_at or 0.0),
         )
+        cooldown_active = float(getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0) > now_value
+        consecutive_floor = float(getattr(self.risk, "consecutive_floor", 0.0) or 0.0)
+        if not cooldown_active and consecutive_floor > floor:
+            closed_for_streak = [p for p in closed_since_resume
+                                 if float(p.closed_at or 0.0) > consecutive_floor]
+        else:
+            closed_for_streak = closed_since_resume
         streak = 0
-        for pos in closed:
+        for pos in closed_for_streak:
             streak = streak + 1 if pos.close_reason == "sl-hit" else 0
+
         daily_pct = daily_usd / equity * 100
         weekly_pct = weekly_usd / equity * 100
-        reasons = self.risk.triggers(daily_pct, weekly_pct, streak)
+        reasons = self.risk.triggers(daily_pct, weekly_pct, streak, now_ts=now_value)
+        # Keep ``broker.halted`` as the explicit operator latch.  The engine's
+        # ``halted`` flag is the combined automatic/manual latch read by the
+        # order preflight; automatic timer expiry must not be mistaken for a
+        # new manual halt on the next refresh.
+        control_after = (
+            self.halted, self.risk.halted,
+            tuple(getattr(self.risk, "trigger_reasons", []) or []),
+            float(getattr(self.risk, "daily_halt_until", 0.0) or 0.0),
+            bool(getattr(self.risk, "weekly_halt", False)),
+            float(getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0),
+            int(getattr(self.risk, "risk_tier", 0) or 0),
+            bool(getattr(self.risk, "manual_halt", False)),
+            float(getattr(self.risk, "resumed_at", 0.0) or 0.0),
+            str(getattr(self.risk, "review_note", "") or ""),
+            float(self.risk_resume_baseline_at or 0.0),
+        )
+        if control_after != control_before:
+            # A tier drop/cooldown is safety state, not just diagnostic output.
+            # Persist it at the trigger so a process restart cannot restore the
+            # pre-drop risk budget.
+            self.save()
         return {
             "daily_pnl_pct": daily_pct,
             "weekly_pnl_pct": weekly_pct,
+            "realized_daily_pnl_usd": daily_realized_usd,
+            "realized_weekly_pnl_usd": weekly_realized_usd,
+            "risk_realized_daily_pnl_usd": daily_risk_realized_usd,
+            "risk_realized_weekly_pnl_usd": weekly_risk_realized_usd,
+            "unrealized_pnl_usd": unrealized_usd,
+            "risk_unrealized_pnl_usd": risk_unrealized_usd,
+            "resume_baseline_at": float(self.risk_resume_baseline_at or 0.0),
+            "resume_baseline_migrated": bool(self.risk_resume_baseline_migrated),
             "consecutive_sl": streak,
             "reasons": reasons,
             "latched_reasons": list(getattr(self.risk, "trigger_reasons", [])),
-            "basis": "retained-realized-exit-events",
+            "basis": "retained-realized-exit-events+last-mark-unrealized-pnl",
+            "unrealized_basis": "last-observed-position-mark-gross-of-entry-fee",
             "complete_account_history": False,
+            "daily_halt_until": float(getattr(self.risk, "daily_halt_until", 0.0) or 0.0),
+            "weekly_halt": bool(getattr(self.risk, "weekly_halt", False)),
+            "consecutive_cooldown_until": float(getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0),
+            "risk_tier": int(getattr(self.risk, "risk_tier", 0)),
+            "effective_risk_pct": float(getattr(self.risk, "effective_risk_pct", self.risk.cfg.risk_pct)),
         }
 
     # --------- persistence ----------
@@ -316,20 +601,78 @@ class PaperBroker:
             or (self.equity_curve[0][0] if self.equity_curve else time.time()))
         self.positions = {k: Position(**v) for k, v in raw.get("positions", {}).items()}
         self.orders = [OrderEvent(**e) for e in raw.get("orders", [])]
+        # Reviewed-resume baselines are part of the risk window, not a UI
+        # detail.  Restore them before the first trigger evaluation; an older
+        # document without them is migrated by refresh_risk_triggers once.
+        self.risk_resume_baseline_at = float(raw.get("risk_resume_baseline_at", 0.0) or 0.0)
+        self.risk_resume_baseline_migrated = bool(raw.get("risk_resume_baseline_migrated", False))
+        raw_baselines = raw.get("risk_resume_baselines", {})
+        restored_baselines: dict[str, dict[str, float]] = {}
+        if isinstance(raw_baselines, dict):
+            for pid, value in raw_baselines.items():
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    pnl = float(value["pnl_usd"])
+                    qty = float(value["filled_qty"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(pnl) and math.isfinite(qty) and qty > 0:
+                    restored_baselines[str(pid)] = {"pnl_usd": pnl, "filled_qty": qty}
+        self.risk_resume_baselines = restored_baselines
         # The kill switch is a latch, and a latch that a restart releases is a
         # timer. The automatic triggers re-arm themselves from the persisted
         # exit events, but a halt an operator armed by hand (or one armed from
         # a reason the events no longer show) was lost with the process. It is
         # stored now and restored into both places that read it.
-        if bool(raw.get("halted")):
-            self.halted = True
-            self.risk.halted = True
-            reasons = raw.get("halt_reasons") or []
-            if isinstance(reasons, list) and hasattr(self.risk, "trigger_reasons"):
-                self.risk.trigger_reasons = sorted(set(self.risk.trigger_reasons) | {str(r) for r in reasons})
+        reasons = raw.get("halt_reasons") or []
+        if not isinstance(reasons, list):
+            reasons = []
+        reasons = {str(r) for r in reasons}
+        # State is authoritative on both the raw document and a reused engine;
+        # never leave old in-memory reasons behind after loading a cleared file.
+        # ``broker.halted`` remains the explicit operator latch; an automatic
+        # reason restored from disk must not become a permanent manual latch.
+        raw_halted = bool(raw.get("halted"))
+        manual_state = bool(
+            raw.get("manual_halt", False) or "manual-halt" in reasons
+            or (raw_halted and not reasons))
+        self.halted = manual_state
+        self.risk.halted = raw_halted
+        if hasattr(self.risk, "trigger_reasons"):
+            self.risk.trigger_reasons = sorted(reasons)
+        for field_name in ("_last_daily_input", "_last_weekly_input", "_last_consecutive_input"):
+            if hasattr(self.risk, field_name):
+                setattr(self.risk, field_name, None)
         # The resume floor has to survive a restart too, or rebooting the box is
         # a back door around the button.
         self.risk.resumed_at = float(raw.get("resumed_at", 0.0) or 0.0)
+        self.risk.manual_halt = manual_state
+        self.risk.daily_halt_until = float(raw.get("daily_halt_until", 0.0) or 0.0)
+        self.risk.weekly_halt = bool(raw.get("weekly_halt", False) or "weekly-loss-halt" in reasons)
+        self.risk.weekly_halt_at = float(raw.get("weekly_halt_at", 0.0) or 0.0)
+        self.risk.consecutive_cooldown_until = float(
+            raw.get("consecutive_cooldown_until", 0.0) or 0.0)
+        self.risk.consecutive_floor = float(
+            raw.get("consecutive_floor", self.risk.resumed_at) or 0.0)
+        self.risk.last_risk_tier_drop_at = float(raw.get("last_risk_tier_drop_at", 0.0) or 0.0)
+        self.risk.risk_tier = max(0, min(3, int(raw.get("risk_tier", 0) or 0)))
+        self.risk.review_note = str(raw.get("risk_review_note", "") or "")
+        self.risk.reviewed_at = float(raw.get("risk_reviewed_at", 0.0) or 0.0)
+        # Older state files stored only a reason and a boolean.  Give those
+        # automatic latches a bounded migration window instead of either
+        # releasing them or leaving them latched forever.
+        if bool(raw.get("halted")):
+            migrated_at = time.time()
+            if "daily-loss-halt" in reasons and self.risk.daily_halt_until == 0:
+                self.risk.daily_halt_until = migrated_at + 24 * 3600
+            if "weekly-loss-halt" in reasons:
+                self.risk.weekly_halt = True
+                if self.risk.weekly_halt_at == 0:
+                    self.risk.weekly_halt_at = migrated_at
+            if "consecutive-stop-halt" in reasons and self.risk.consecutive_cooldown_until == 0:
+                self.risk.consecutive_cooldown_until = migrated_at + 48 * 3600
+        self.risk._sync_halt(time.time())
         self._sync_open_heat()
 
     def load(self):
@@ -436,6 +779,25 @@ class PaperBroker:
             "halted": bool(self.halted or getattr(self.risk, "halted", False)),
             "halt_reasons": sorted(getattr(self.risk, "trigger_reasons", []) or []),
             "resumed_at": float(getattr(self.risk, "resumed_at", 0.0) or 0.0),
+            "risk_resume_baseline_at": float(self.risk_resume_baseline_at or 0.0),
+            "risk_resume_baselines": self.risk_resume_baselines,
+            "risk_resume_baseline_migrated": bool(self.risk_resume_baseline_migrated),
+            "manual_halt": bool(
+                getattr(self.risk, "manual_halt", False)
+                or "manual-halt" in (getattr(self.risk, "trigger_reasons", []) or [])
+                or ((self.halted or getattr(self.risk, "halted", False))
+                    and not (getattr(self.risk, "trigger_reasons", []) or []))),
+            "daily_halt_until": float(getattr(self.risk, "daily_halt_until", 0.0) or 0.0),
+            "weekly_halt": bool(getattr(self.risk, "weekly_halt", False)),
+            "weekly_halt_at": float(getattr(self.risk, "weekly_halt_at", 0.0) or 0.0),
+            "consecutive_cooldown_until": float(
+                getattr(self.risk, "consecutive_cooldown_until", 0.0) or 0.0),
+            "consecutive_floor": float(getattr(self.risk, "consecutive_floor", 0.0) or 0.0),
+            "last_risk_tier_drop_at": float(
+                getattr(self.risk, "last_risk_tier_drop_at", 0.0) or 0.0),
+            "risk_tier": int(getattr(self.risk, "risk_tier", 0) or 0),
+            "risk_review_note": str(getattr(self.risk, "review_note", "") or ""),
+            "risk_reviewed_at": float(getattr(self.risk, "reviewed_at", 0.0) or 0.0),
         }, ensure_ascii=False, indent=1)
         tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
@@ -662,7 +1024,8 @@ class PaperBroker:
             "plan_entry": None, "execution_entry": None, "execution_rr": None,
             "min_rr": MIN_RR, "depth_ok": False, "depth_sufficient": False,
             "requested_qty": float(qty) if math.isfinite(qty) else None,
-            "filled_qty": None, "executable": False, "blocked_by": None,
+            "filled_qty": None, "unfilled_qty": float(qty) if math.isfinite(qty) and qty > 0 else None,
+            "partial_fill": False, "executable": False, "blocked_by": None,
             "stop": stop, "tp1": tp1, "tp2": tp2,
         }
         if side not in ("buy", "sell") or not math.isfinite(qty) or qty <= 0:
@@ -682,15 +1045,24 @@ class PaperBroker:
             return {**base, "blocked_by": "execution-preview-unavailable"}
         fill_price = float(quote.get("fill_price") or 0.0)
         filled_qty = float(quote.get("filled_qty") or 0.0)
-        depth_ok = price is not None or (fill_price > 0 and filled_qty > 0)
+        # Depth describes the quote, not the mere presence of a limit price.
+        # A non-crossing limit has no executable depth; a partial fill has some
+        # depth but is not sufficient for the requested quantity.  Partial
+        # fills remain allowed by policy, so ``executable`` and
+        # ``depth_sufficient`` are deliberately different fields.
+        depth_ok = fill_price > 0 and filled_qty > 0
+        depth_sufficient = filled_qty >= qty - 1e-12
+        unfilled_qty = max(0.0, float(qty) - filled_qty)
         out = {
             **base,
             "plan_entry": price,
             "execution_entry": fill_price if fill_price > 0 else None,
             "execution_rr": quote.get("execution_rr"),
             "depth_ok": depth_ok,
-            "depth_sufficient": price is not None or filled_qty >= qty - 1e-12,
+            "depth_sufficient": depth_sufficient,
             "filled_qty": filled_qty if filled_qty > 0 else None,
+            "unfilled_qty": unfilled_qty,
+            "partial_fill": filled_qty > 0 and not depth_sufficient,
             "stop": quote.get("stop"), "tp1": quote.get("tp1"), "tp2": quote.get("tp2"),
             "execution": quote.get("execution"),
             "mid_at_submit": quote.get("mid_at_submit") or None,
@@ -816,7 +1188,7 @@ class PaperBroker:
             max_heat_pct=getattr(self.risk.cfg, "max_heat_pct", 6.0),
             min_cash_pct=getattr(self.risk.cfg, "min_cash_pct", 10.0),
             max_single_asset_pct=getattr(self.risk.cfg, "max_single_asset_pct", 25.0),
-            risk_pct_cap=getattr(self.risk.cfg, "risk_pct", 0.75),
+            risk_pct_cap=getattr(self.risk, "effective_risk_pct", getattr(self.risk.cfg, "risk_pct", 0.75)),
             halted=bool(self.halted or getattr(self.risk, "halted", False)),
             notional_usd=notional_usd, fee_usd=fee_usd, risk_usd=risk_usd,
             min_notional_usd=min_notional_usd(symbol, rate),
@@ -888,7 +1260,10 @@ class PaperBroker:
                                        "execution": execution, "mid": mid_at_submit,
                                        "requested": float(qty)}))
         self.orders.append(OrderEvent(time.time(), "fill", symbol, side, filled_qty, fill_price,
-                                      {"source": source, "fee": fee, "clientOrderId": coid}))
+                                      {"source": source, "fee": fee, "clientOrderId": coid,
+                                       "requested": float(qty),
+                                       "unfilled": max(0.0, float(qty) - filled_qty),
+                                       "partial_fill": filled_qty < float(qty) - 1e-12}))
         self._mark_equity_minute()
         self.save()
         return pos
@@ -969,6 +1344,7 @@ class PaperBroker:
             # second time (the sale proceeds were already credited at entry).
             self.cash -= notional_out / rate + fee_out_usd
 
+        risk_pnl, allocated_resume_baseline = self._risk_exit_pnl(pos, sold_qty, pnl_net)
         pos.filled_qty = max(0.0, open_qty - sold_qty)
         pos.size_quote = max(0.0, pos.size_quote - cost_basis_quote)
         pos.size_usd = max(0.0, pos.size_usd - cost_basis_usd)
@@ -995,6 +1371,9 @@ class PaperBroker:
         self._mark_equity_minute()
         self.orders.append(OrderEvent(time.time(), kind, pos.symbol, pos.side, sold_qty, spx,
                                       {"reason": reason, "pnl": pnl_net, "fee": fee_out,
+                                       "risk_pnl": risk_pnl,
+                                       "risk_resume_baseline_pnl": allocated_resume_baseline,
+                                       "position_id": pos.id,
                                        "risk": pos.risk_usd, "clientOrderId": pos.client_order_id,
                                        "requested_exit_qty": open_qty,
                                        "remaining_open": pos.filled_qty,
@@ -1051,6 +1430,8 @@ class PaperBroker:
                     else:
                         pnl_tp1 = (pos.size_quote * frac - notional_tp1) / rate - fee_tp1 / rate
                         self.cash -= notional_tp1 / rate + fee_tp1 / rate
+                    risk_pnl_tp1, allocated_resume_baseline_tp1 = self._risk_exit_pnl(
+                        pos, sold_qty, pnl_tp1)
                     pos.filled_qty -= sold_qty
                     pos.size_quote -= pos.size_quote * frac
                     pos.size_usd -= cost_basis_tp1
@@ -1060,6 +1441,9 @@ class PaperBroker:
                     changed = True
                     self.orders.append(OrderEvent(time.time(), "tp1", pos.symbol, pos.side, sold_qty, spx,
                                                   {"pnl_pct": diff, "pnl": pnl_tp1, "fee": fee_tp1,
+                                                   "risk_pnl": risk_pnl_tp1,
+                                                   "risk_resume_baseline_pnl": allocated_resume_baseline_tp1,
+                                                   "position_id": pos.id,
                                                    "risk": pos.risk_usd,
                                                    "requested_exit_qty": exit_qty,
                                                    "clientOrderId": pos.client_order_id}))

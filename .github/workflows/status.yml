@@ -137,6 +137,82 @@ jobs:
         run: |
           ssh prod 'sudo -n -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/paper_state_summary.py /srv/nobi-data/paper_state.json --events 20 2>&1' | tee paper_book.txt
 
+      - name: Auto-approval audit evidence (read-only)
+        continue-on-error: true
+        run: |
+          # Fixed read-only snippet: no file is written on the production host.
+          # The database is opened in SQLite read-only mode; if the deploy user
+          # cannot read it, the error is preserved in the artifact for the owner.
+          ssh prod '/opt/nobi/.venv/bin/python -' <<'PY' | tee audit_evidence.json
+          import json
+          import sqlite3
+          from datetime import UTC, datetime
+
+          DB = "/srv/nobi-data/journal.db"
+          ACTIONS = ("paper.order.auto-approve", "paper.order.auto")
+          result = {
+              "ok": False,
+              "read_only": True,
+              "database": DB,
+              "generated_at": datetime.now(UTC).isoformat(),
+          }
+          conn = None
+          try:
+              conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+              conn.row_factory = sqlite3.Row
+              conn.execute("PRAGMA query_only=ON")
+              conn.execute("BEGIN")
+              since = int(datetime.now(UTC).timestamp()) - 24 * 3600
+              result["window_since"] = datetime.fromtimestamp(since, UTC).isoformat()
+              rows = conn.execute(
+                  """SELECT id,ts,action,actor,result,detail FROM audit_log
+                     WHERE ts>=? AND action IN (?,?)
+                     ORDER BY ts DESC,id DESC LIMIT 500""",
+                  (since, *ACTIONS),
+              ).fetchall()
+              events = []
+              reason_counts = {}
+              action_result_counts = {}
+              for row in rows:
+                  item = dict(row)
+                  try:
+                      item["detail"] = json.loads(item["detail"]) if item["detail"] else None
+                  except (TypeError, ValueError):
+                      pass
+                  events.append(item)
+                  key = f"{item['action']}:{item['result']}"
+                  action_result_counts[key] = action_result_counts.get(key, 0) + 1
+                  if item["result"] != "ok":
+                      detail = item["detail"] if isinstance(item["detail"], dict) else {}
+                      reason = detail.get("reason") or detail.get("error") or "unknown"
+                      reason_counts[str(reason)] = reason_counts.get(str(reason), 0) + 1
+              result.update({
+                  "ok": True,
+                  "events": events,
+                  "event_count": len(events),
+                  "action_result_counts": action_result_counts,
+                  "refusal_reason_counts": reason_counts,
+              })
+              metadata = {}
+              for key in ("auto_approve", "exec_mode"):
+                  row = conn.execute("SELECT value FROM journal_meta WHERE key=?", (key,)).fetchone()
+                  if row is None:
+                      metadata[key] = None
+                  else:
+                      try:
+                          metadata[key] = json.loads(row["value"])
+                      except (TypeError, ValueError):
+                          metadata[key] = row["value"]
+              result["persisted_journal_meta"] = metadata
+              result["metadata_note"] = "Persisted journal values, not a live in-memory API probe."
+          except Exception as exc:
+              result["error"] = f"{type(exc).__name__}: {exc}"
+          finally:
+              if conn is not None:
+                  conn.close()
+          print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+          PY
+
       - name: Holdout cutoff (ADR-0052)
         run: |
           # `show` exits 1 while the cutoff is not frozen; that is information, not a failure.
@@ -166,6 +242,7 @@ jobs:
             health.json
             diagnostic.txt
             paper_book.txt
+            audit_evidence.json
             shadow_backfill.md
             pump_chase.md
           if-no-files-found: ignore

@@ -62,6 +62,13 @@ async function run(file) {
     w.eval('queue[0].execPerf = performance.now() - 21000;');
     w.queueTick();
     assert.ok(/stale|کهنه/.test(row.querySelector('[data-qexec]').textContent));
+    assert.equal(row.querySelector('.qApp').disabled, true, 'stale preview must lock Approve');
+    assert.equal(row.querySelector('[data-qrr]').textContent, '—', 'stale RR must not remain live');
+    let staleOrderCalls = 0;
+    api.postPaperOrder = async () => { staleOrderCalls++; return { ok: false, error: 'should-not-send' }; };
+    w.resolveQ(w.eval('queue[0].id'), true);
+    await turn();
+    assert.equal(staleOrderCalls, 0, 'resolveQ must reject a stale preview even when called directly');
 
     // Edited levels ask the server for a fresh execution preview and gate Approve.
     const projection = { ok: true, projection: { loss_at_stop_pct_of_equity: 0.42, blocked: false } };
@@ -74,6 +81,9 @@ async function run(file) {
     await w.askRowWhatIf(w.eval('queue[0]'));
     assert.equal(w.document.querySelector('.qApp').disabled, false);
     w.toggleRowEdit(w.eval('queue[0].id'));
+    // Closing the editor invalidates its draft preview; restore a fresh quote
+    // for the non-edited row before testing the actual submit path.
+    w.eval('queue[0].execPerf = performance.now();');
 
     // A definite broker refusal retires the candle instead of inviting an immediate retry.
     let orderCalls = 0;
