@@ -2,11 +2,14 @@
 
 [English](CHANGELOG.en.md) · **فارسی**
 
-## بعدی (unreleased)
+## 3.3.0
 
 - **به‌روزرسانی وضعیت استقرار:** پس از استقرار موفق `v3.2.1`، «آخرین نسخهٔ مستقر»
-  در README و راهنمای انتشار از `3.1.0` به `3.2.1` به‌روز شد. این تغییر فقط
-  مستندات است و نسخهٔ کاری، تگ یا Release جدیدی ایجاد نمی‌کند.
+  در README و راهنمای انتشار به `3.2.1` به‌روز شد. نسخهٔ کاری این چرخه `3.3.0`
+  است و آخرین نسخهٔ مستقر همچنان `3.2.1` باقی می‌ماند.
+- **هماهنگ‌سازی کنترل‌های ریسک و auto-approve:** مسیرهای backtest، risk engine، paper trading و auto-approve با ADR-0008 هم‌خوان شدند و پوشش‌های regression مربوط به گیت‌های fail-closed و persistence اضافه شد.
+- **گزارش read-only حسابرسی auto-approve:** workflow وضعیت در `.github/workflows/status.yml`، رویدادهای auto-approve و metadata ژورنال را با SQLite read-only جمع‌آوری و artifact می‌کند؛ بدون نوشتن روی سرور، و جایگزین Deploy یا تغییر production نیست.
+- **اصلاح CI:** narrowing نوع `scan_age` در `server/main.py` و حذف مقداردهی/متغیرهای بلااستفاده در `nbx-core.js` برای mypy و ESLint.
 
 ## 3.2.1
 

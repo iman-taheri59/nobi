@@ -2,12 +2,18 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
-## Unreleased
+## 3.3.0
 
 - **Deployment status documentation:** after the successful `v3.2.1` deploy, the
-  "last deployed version" in the READMEs and release guide is updated from
-  `3.1.0` to `3.2.1`. This is documentation only; it does not cut a new version,
-  tag, or Release.
+  "last deployed version" in the READMEs and release guide is updated to
+  `3.2.1`. The working version for this cycle is `3.3.0`; the last deployed
+  version remains `3.2.1`.
+- **Risk-control and auto-approval reconciliation:** aligned backtest, risk engine, paper trading, and auto-approve paths with ADR-0008 and added regression coverage for fail-closed gates and persistence.
+- **Read-only auto-approval audit evidence:** the Status workflow in
+  `.github/workflows/status.yml` collects production status, auto-approval audit
+  events, and journal metadata using SQLite read-only mode without writing to the
+  server; it does not deploy or modify production.
+- **CI fixes:** explicit scan-age narrowing in `server/main.py` and removal of unused assignments/variables in `nbx-core.js` for mypy and ESLint.
 
 ## 3.2.1
 
