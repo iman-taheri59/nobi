@@ -16,6 +16,8 @@ paper broker).
 from __future__ import annotations
 
 import inspect
+import sqlite3
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -238,6 +240,60 @@ def test_the_resolver_stamps_each_symbol_with_its_own_market(tmp_path):
         "JOIN signal_log s ON s.id=o.signal_id WHERE o.horizon_key='H1'"))
     assert stored["AAAUSDT"] == pytest.approx(0.26)
     assert stored["BBBIRT"] == pytest.approx(0.50)
+
+
+def test_the_performance_page_shows_the_per_market_split():
+    """The split is only reporting if the operator can see it."""
+    html = (Path(__file__).resolve().parents[2] / "index.html").read_text(encoding="utf-8")
+    assert 'id="pExpSub"' in html
+    assert "perfMeta.byMarket=d.by_market" in html
+    assert "exp_net" in html                       # the number rendered, not exp_gross
+
+
+def _resolved_pair(tmp_path):
+    """One resolved H2 row per market, through the real resolver."""
+    conn = journal.connect(tmp_path / "j.db")
+    df = _df()
+    ts0 = 1_700_000_000 + 11 * 900
+    rows = []
+    for symbol in ("AAAUSDT", "BBBIRT"):
+        row = journal.make_row({"symbol": symbol, "tf": "15m", "direction": "LONG", "score": 70,
+                                "liquidity_score": 60, "composite": 70, "lastClose": 100.0,
+                                "risk": {"atr": 0.5}}, ts0, origin="live", source="test")
+        assert row is not None
+        rows.append(row)
+    journal.insert_rows(conn, rows)
+    journal.resolve_symbol(conn, "AAAUSDT", "15m", df)
+    journal.resolve_symbol(conn, "BBBIRT", "15m", df)
+    return conn
+
+
+def test_the_summary_reports_the_kpis_split_by_market(tmp_path):
+    block = journal.summary(_resolved_pair(tmp_path))["by_market"]
+    assert set(block) == {"USDT", "IRT"}
+    assert block["USDT"]["fee_pct_in_force"] == pytest.approx(0.26)
+    assert block["IRT"]["fee_pct_in_force"] == pytest.approx(0.50)
+    # Each row is charged its own market, so the net is gross minus that market's
+    # fee in R (stop distance is 1 % of entry).
+    assert block["USDT"]["exp_net"] == pytest.approx(block["USDT"]["exp_gross"] - 0.26, abs=1e-3)
+    assert block["IRT"]["exp_net"] == pytest.approx(block["IRT"]["exp_gross"] - 0.50, abs=1e-3)
+    assert block["IRT"]["exp_net"] < block["USDT"]["exp_net"]
+    # The stored fee per market is the one in force (no mixed basis on new rows).
+    assert list(block["USDT"]["fee_pct_seen"]) == ["0.26"]
+    assert list(block["IRT"]["fee_pct_seen"]) == ["0.5"]
+    assert block["USDT"]["coverage"] == pytest.approx(1.0)
+    assert block["USDT"]["n_net"] == block["USDT"]["n"] == 1
+
+
+def test_the_summary_says_which_fee_each_row_was_charged(tmp_path):
+    """R‑29: rows written under the old flat 0.4 % stay visible as a mixed basis."""
+    conn = _resolved_pair(tmp_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("UPDATE signal_outcomes SET fee_pct=0.4, r_net = r_multiple - 0.37")
+    conn.commit()
+    block = journal.summary(conn)["by_market"]
+    assert "0.4" in block["USDT"]["fee_pct_seen"]
+    assert "0.4" in block["IRT"]["fee_pct_seen"]
 
 
 def test_the_settings_view_publishes_the_rates_without_writing_them():

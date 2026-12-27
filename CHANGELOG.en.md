@@ -33,6 +33,13 @@
   runtime write: the rate follows the account's tier, so changing it is an env
   change — which keeps `config_hash` and every backtest/live comparison
   meaningful.
+- **Reporting split per market:** `journal.summary` now returns a `by_market`
+  block — per quote market: `n`, `hit`, `exp_gross`, `exp_net`, `coverage`,
+  `vpf_gross`, the rate in force, and `fee_pct_seen` (the fee values actually
+  stored on those rows — the honest answer to R‑29). The performance page's
+  expectancy card prints both net numbers under the blended one. Reason: a toman
+  row pays 0.50 % round trip against 0.26 %, so one blended number hid a 0.22 R
+  difference — the same size as the effects being measured.
 - **Tests:** `server/tests/test_fee_schedule.py` (21 tests) pins the published
   schedule (as reference), the absence of a tier key, override precedence, env
   re-read, validation, symbol→market detection, and the

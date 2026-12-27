@@ -805,7 +805,7 @@
       <!-- KPI row -->
       <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-7 gap-3 sm:gap-4">
         <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.hit"></div><div class="num font-extrabold text-base sm:text-xl text-emerald-400" id="pHit"></div><div class="text-[10px] text-zinc-500 num" id="pHitSub"></div></div>
-        <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.exp"></div><div class="num font-extrabold text-base sm:text-xl text-emerald-400" id="pExp"></div><div class="text-[10px] text-zinc-500" data-i18n="perf.sub2"></div></div>
+        <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.exp"></div><div class="num font-extrabold text-base sm:text-xl text-emerald-400" id="pExp"></div><div class="text-[10px] text-zinc-500"><span data-i18n="perf.sub2"></span><span id="pExpSub" class="num block"></span></div></div>
         <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.pf"></div><div class="num font-extrabold text-base sm:text-xl" id="pPf"></div><div class="text-[10px] text-zinc-500" data-i18n="perf.sub3"></div></div>
         <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.ic"></div><div class="num font-extrabold text-base sm:text-xl text-sky-300" id="pIc"></div><div class="text-[10px] text-zinc-500" data-i18n="perf.sub4"></div></div>
         <div class="glass p-3.5 sm:p-4"><div class="text-[10px] sm:text-[11px] text-zinc-500 mb-1" data-i18n="perf.signals"></div><div class="num font-extrabold text-base sm:text-xl" id="pSig"></div><div class="text-[10px] text-zinc-500" data-i18n="perf.sub5"></div></div>
@@ -4156,7 +4156,7 @@ function outcomeCell(v){
 const pNumber = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
 const pFmt = (v, dec=0) => pNumber(v) === null ? '—' : fmtNum(v,dec);
 let calData = [];
-let perfMeta = { origins:{}, generated:null, loading:false, state:'idle', seq:0, origin:'', window:'all', holdout:null };
+let perfMeta = { origins:{}, generated:null, loading:false, state:'idle', seq:0, origin:'', window:'all', holdout:null, byMarket:null };
 function perfStateText(){
   return t(perfMeta.state==='loading'?'perf.loading':perfMeta.state==='standalone'?'perf.requiresServer':perfMeta.state==='error'?'perf.readError':'perf.idle');
 }
@@ -4197,6 +4197,16 @@ function renderPerf(){
   byId('pHit').removeAttribute('title');
   byId('pHitSub').textContent=ready?t('perf.sub1').replace('{n}',pFmt(k.res)):perfStateText();
   byId('pExp').textContent=ready&&pNumber(k.exp)!==null?`${k.exp>=0?'+':''}${pFmt(k.exp,2)}R`:'—';
+  // The two books pay different fees, so a blended expectancy hides the gap the
+  // toman market adds. Show each market's *net* number under the blended one.
+  const bm=perfMeta.byMarket, expSub=byId('pExpSub');
+  if(expSub){
+    const parts=ready&&bm?Object.keys(bm).filter(m=>pNumber(bm[m]&&bm[m].exp_net)!==null)
+      .map(m=>`${m} ${bm[m].exp_net>=0?'+':''}${pFmt(bm[m].exp_net,2)}R`):[];
+    expSub.textContent=parts.length?parts.join(' · '):'';
+    expSub.title=parts.length&&LANG==='fa'?'امیدریاضی خالص به تفکیک بازار مظنه (کارمزد هر بازار در همان ردیف)':
+      (parts.length?'net expectancy per quote market; each row pays its own market\'s fee':'');
+  }
   byId('pPf').textContent=ready?(perfMeta.vpfState==='no_losses'?(LANG==='fa'?'∞ · بدون زیان':'∞ · no losses'):pFmt(k.vpf,2)):'—';
   byId('pPf').title=ready&&perfMeta.vpfState==='no_losses'?(LANG==='fa'?'بدون نمونهٔ زیان‌ده؛ این PF پایدار یا اثبات سودآوری نیست.':'No losing samples; not a stable PF or proof of profitability.'):'';
   byId('pIc').textContent=ready?pFmt(k.ic,2):'—';
@@ -4244,7 +4254,7 @@ async function loadPerf(days){
     if(!validPerf(d))throw Error('invalid summary');
     for(const k of Object.keys(perfKpi))perfKpi[k]=d.kpi[k];
     famRows.push(...d.families);hzRows.push(...d.horizons);perfSignals.push(...d.signals);calData=d.calibration;
-    perfMeta.generated=d.generated_at||null;perfMeta.vpfState=d.vpf_state;perfMeta.holdout=d.holdout||null;perfMeta.state='ready';
+    perfMeta.generated=d.generated_at||null;perfMeta.vpfState=d.vpf_state;perfMeta.holdout=d.holdout||null;perfMeta.byMarket=d.by_market||null;perfMeta.state='ready';
     renderPerf();drawCal();renderMsi(d.msi);
     // Authenticated common adapter; read-only GET, never lifecycle/backfill/baseline.
     let st=null;

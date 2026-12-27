@@ -1326,6 +1326,59 @@ def _filters(tf, origin, source, since) -> tuple[str, list]:
     return " AND ".join(where), params
 
 
+def market_breakdown(rows: Any) -> dict[str, Any]:
+    """Split the resolved H2 sample by the market its fee was charged in.
+
+    Decision 5 keeps both quote markets in scope, but a toman row pays 0.50 %
+    round trip against 0.26 % on the USDT book, so a single blended expectancy
+    hides a 0.22 R difference — exactly the size of the effects we are trying to
+    measure. Every row is charged its own market's rate (`fee_pct`), so the split
+    here is the one an operator can act on: "the toman half is what is losing".
+
+    ``fee_pct_seen`` reports the fee values actually stored, which is also the honest
+    answer to R‑29: rows written before the per-market schedule carry the old flat
+    0.4 %, and mixing them into one net number is not a comparison.
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        cols = r.keys()          # a row written before a column existed has no key
+        market = fees.market_of(r["symbol"],
+                               r["price_contract"] if "price_contract" in cols else None)
+        bucket = buckets.setdefault(str(market), {"r": [], "net": [], "fees": {}})
+        bucket["r"].append(float(r["r_multiple"] or 0.0))
+        net = r["r_net"] if "r_net" in cols else None
+        if net is not None:
+            bucket["net"].append(float(net))
+        fee = r["fee_pct"] if "fee_pct" in cols else None
+        if fee is not None:
+            key = round(float(fee), 4)
+            bucket["fees"][key] = bucket["fees"].get(key, 0) + 1
+
+    out: dict[str, Any] = {}
+    for market in fees.MARKETS:
+        found = buckets.get(market)
+        if not found or not found["r"]:
+            continue
+        rs, nets = found["r"], found["net"]
+        fees_seen = found["fees"]
+        wins = [x for x in rs if x > 0]
+        losses = [x for x in rs if x < 0]
+        gross_l = abs(sum(losses))
+        pf = (sum(wins) / gross_l) if gross_l > 0 else (None if not wins else float("inf"))
+        out[market] = {
+            "n": len(rs),
+            "hit": round(len(wins) / len(rs), 4),
+            "exp_gross": round(sum(rs) / len(rs), 3),
+            "exp_net": round(sum(nets) / len(nets), 3) if nets else None,
+            "n_net": len(nets),
+            "coverage": round(len(nets) / len(rs), 4),
+            "vpf_gross": (round(pf, 2) if pf is not None and math.isfinite(pf) else None),
+            "fee_pct_in_force": fees.round_trip_pct(market),
+            "fee_pct_seen": {str(k): v for k, v in sorted(fees_seen.items())},
+        }
+    return out
+
+
 def summary(conn: sqlite3.Connection, *, tf: str | None = None,
             since: int | None = None, source: str | None = None,
             origin: str | None = None, limit: int = 60) -> dict[str, Any]:
@@ -1349,7 +1402,7 @@ def summary(conn: sqlite3.Connection, *, tf: str | None = None,
 
     resolved = conn.execute(
         f"""SELECT s.id, s.symbol, s.composite, s.features, s.source, s.ts,
-                   o.r_multiple, o.return_pct
+                   s.price_contract, o.r_multiple, o.return_pct, o.r_net, o.fee_pct
             FROM signal_evidence s JOIN signal_outcomes o ON o.signal_id = s.id
             WHERE o.horizon_key='H2' AND s.direction='LONG' AND s.voided_at IS NULL
               AND {where}
@@ -1529,6 +1582,8 @@ def summary(conn: sqlite3.Connection, *, tf: str | None = None,
             "pending": max(0, sig - len(resolved)),
             "void": voided_n,
         },
+        "by_market": market_breakdown(resolved),
+        "fee_in_force": {market: fees.round_trip_pct(market) for market in fees.MARKETS},
         "horizons": horizons,
         "families": families,
         "calibration": calibration,
