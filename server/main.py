@@ -72,7 +72,6 @@ import signal_drift
 import signal_evidence_view
 import signal_intelligence
 from adaptive import AdaptiveError as AdaptiveRefusal
-from auto_approve import MAX_SCAN_AGE_CEILING_S
 from auto_approve import STORE as AUTO_APPROVE
 from backtest import SLIP_BPS, grid_search, run_and_save
 from benchmark import MIN_OBS as BENCH_MIN_OBS
@@ -3623,11 +3622,62 @@ async def fa(symbol: str):
     }
 
 
-#: 2.5.2 — how old the scan behind an approvable plan may be. The dashboard
-#: polls `/api/signals` every two minutes and that poll triggers the rescan, so a
-#: healthy page keeps this under ~150 s; five minutes means two missed polls.
-#: Never below `SIGNALS_TTL_S`, or every plan would be born stale.
-QUEUE_SCAN_MAX_AGE_S = max(float(SIGNALS_TTL_S), float(os.getenv("NBX_QUEUE_SCAN_MAX_AGE_S", "300")))
+#: 3.3.1 — how old the scan behind an approvable plan may be.
+#:
+#: The old value was a flat 300 s, justified by "the dashboard polls every two
+#: minutes and that poll triggers the rescan". That premise is true for the
+#: *human* path only: `/api/signals` refreshes the cache, so an open tab keeps
+#: the age under ~150 s. The unattended auto-approval loop that ADR-0024 exists
+#: for has no tab, so its only refresher is `NBX_SCAN_LOOP_S`, and that loop is
+#: **bar-aligned** (`scan_loop_delay`): with the documented `300` on a `15m`
+#: scan the effective cadence is 900 s. A 300 s ceiling against a 900 s cadence
+#: refuses every candidate for the last two thirds of every cycle — measured on
+#: capoy.ir: 3 996 of 6 344 refusals in 24 h (63 %) were `scan-too-old`, and the
+#: 34 % that were `kill-switch-armed` are exactly the fresh third.
+#:
+#: So the ceiling is now derived from the cadence it actually has to cover:
+#: one full scan period + the post-close grace + slack for the scan itself.
+#: `NBX_QUEUE_SCAN_MAX_AGE_S` can still raise it by hand; it can never lower it
+#: below `SIGNALS_TTL_S` or below the cadence, because a ceiling smaller than
+#: the refresh interval is a refusal generator, not a guard.
+#
+#: The *substance* of the guard is unchanged and does not depend on this number:
+#: the candle window (`queue-signal-expired`), the live-mid drift gate
+#: (`queue-price-moved`) and the book walk in `place_limit` all still run at
+#: submission time. Scan age says "how old is the score", not "how far has the
+#: price moved" — the latter is measured live and was never derived from here.
+SCAN_AGE_SLACK_S = max(0, int(os.getenv("NBX_SCAN_AGE_SLACK_S", "120")))
+
+
+def scan_age_ceiling() -> float:
+    """Scan-age ceiling in seconds, derived from the configured scan cadence.
+
+    A scan loop that is off (`NBX_SCAN_LOOP_S=0`) contributes no cadence: the
+    human path is then refreshed by `/api/signals` itself, which is what the
+    flat 300 s was calibrated for, so that stays the floor.
+    """
+    explicit = 300.0
+    raw = os.getenv("NBX_QUEUE_SCAN_MAX_AGE_S")
+    if raw is not None and str(raw).strip():
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            value = 300.0
+        if math.isfinite(value) and value > 0:
+            explicit = value
+    cadence = 0.0
+    try:
+        every = scan_loop_seconds()
+        grace = scan_loop_grace_seconds()
+    except ValueError:
+        every, grace = 0, SCAN_LOOP_GRACE_DEFAULT_S
+    if every:
+        step = queue_policy.TF_SECONDS.get(os.getenv("NBX_SCAN_LOOP_TF", "15m") or "15m") or 0
+        cadence = float(max(every, step) + grace + SCAN_AGE_SLACK_S)
+    return max(float(SIGNALS_TTL_S), explicit, cadence)
+
+
+QUEUE_SCAN_MAX_AGE_S = scan_age_ceiling()
 #: 2.5.2 — how far the market may sit from the plan's entry before the row is
 #: locked: 1.5 % or 0.5×ATR, whichever trips first.
 QUEUE_DRIFT_PCT = max(0.1, float(os.getenv("NBX_QUEUE_DRIFT_PCT", "1.5")))
@@ -5065,6 +5115,12 @@ AUTO_APPROVE_REFRESH_RETRY_S = max(30.0, AUTO_APPROVE_INTERVAL_S)
 _AUTO_APPROVE_REFRESH_INFLIGHT: dict[str, asyncio.Task] = {}
 _AUTO_APPROVE_REFRESH_ATTEMPTED: dict[str, float] = {}
 _AUTO_APPROVE_LAST: dict[str, float] = {}
+#: 3.3.1 — while a kill switch is armed the loop cannot place anything, so it
+#: records **one** row per this many seconds instead of up to five rows a
+#: minute. Production evidence: 2 173 identical `kill-switch-armed` rows in one
+#: day, each naming one symbol, for a single global condition.
+AUTO_APPROVE_HALT_AUDIT_S = max(0.0, float(os.getenv("NBX_AUTO_APPROVE_HALT_AUDIT_S", "600")))
+_AUTO_APPROVE_HALT_AUDIT_AT: dict[str, float] = {}
 _AUTO_APPROVE_STATE: dict[str, Any] = {
     "last_tick_at": None,
     "considered": 0,
@@ -5138,38 +5194,43 @@ def _composite_admissible(snap: Any) -> bool:
 def _auto_approve_refresh_needed(tf: str, candidates: list[dict]) -> bool:
     """Should a stale cache be refreshed for this auto-approve pass?
 
-    Refresh is deliberately limited to a cache whose bars are still inside the
-    queue window.  An expired bar, an invalid context, or missing bar
-    provenance means "do not refresh and do not approve"; a rescan must never
-    be used to move an expired approval back into the eligible window.
+    3.3.1 — decided **per candidate**. The old rule was all-or-nothing: one
+    candidate whose bar had already expired (or whose provenance read failed)
+    returned ``False`` for the whole pass, so the candidates that were merely
+    stale never got their refresh either and the tick refused all five. One bad
+    symbol could starve the queue.
+
+    The design boundary is unchanged, and is now enforced per candidate:
+    an expired bar by itself is **not** a reason to rescan (a rescan must never
+    move an expired approval back into the eligible window; the next bar comes
+    from the scan loop), an unreadable provenance is skipped rather than
+    treated as permission, and an expired candidate is ignored *here* — the
+    order loop still refuses it with its own fail-closed reason.
     """
     if not candidates:
         return False
     bars = (_cached.get("signals_bars", {}) or {}).get(tf) or {}
     if not isinstance(bars, dict) or not bars:
         return False
-    contexts: list[dict] = []
     for snap in candidates:
         sym = str((snap or {}).get("symbol") or "").upper()
         if not sym or sym not in bars or bars.get(sym) is None:
-            return False
+            continue
         try:
             current = _queue_context(sym, tf, "buy")
         except Exception:
             # A broken provenance read is not a reason to go to the exchange.
-            return False
+            continue
         if not current.get("ok"):
-            # In particular, queue-signal-expired stays expired.  Other
-            # invalid contexts likewise remain fail-closed.
-            return False
-        contexts.append(current)
-    for current in contexts:
+            # queue-signal-expired and friends stay fail-closed and do not
+            # argue for a refresh on their own; see the docstring.
+            continue
         age = current.get("scan_age_s")
         if current.get("stale"):
             return True
         if not isinstance(age, (int, float)) or not math.isfinite(age):
             return True
-        if age < 0 or age > MAX_SCAN_AGE_CEILING_S:
+        if age < 0 or age > QUEUE_SCAN_MAX_AGE_S:
             return True
     return False
 
@@ -5433,6 +5494,44 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
         # A kill switch is not a reason to spend exchange rate budget refreshing
         # prices that cannot be used for an order.
         refresh_status = "risk-halted"
+        out["scan_refresh"] = refresh_status
+        # 3.3.1 — a kill switch is a *global* condition: no candidate can be
+        # placed, so walking the top five and writing one blocked row each is
+        # noise, not evidence (2 173 identical rows in one day on capoy.ir).
+        # Answer once, throttled, and say what would clear it.
+        reasons = list(getattr(risk, "trigger_reasons", []) or [])
+        if not reasons:
+            reasons = list(getattr(broker_risk, "trigger_reasons", []) or [])
+        reason = ",".join(["kill-switch-armed", *reasons])
+        top = candidates[0].get("symbol") if candidates else None
+        out["refused"].append({"symbol": top, "reason": reason, "global": True})
+        last_audit = _AUTO_APPROVE_HALT_AUDIT_AT.get(reason, 0.0)
+        if now - last_audit >= AUTO_APPROVE_HALT_AUDIT_S:
+            _AUTO_APPROVE_HALT_AUDIT_AT[reason] = now
+            cooldown_until = float(getattr(risk, "consecutive_cooldown_until", 0.0) or 0.0)
+            audit(
+                "paper.order.auto-approve",
+                actor="auto-approve",
+                result="blocked",
+                detail={
+                    "tf": tf,
+                    "reason": reason,
+                    "global": True,
+                    "candidates": [str((c or {}).get("symbol") or "") for c in candidates],
+                    "cooldown_until": cooldown_until or None,
+                    "clears_by": (
+                        "cooldown" if cooldown_until and cooldown_until > now else "operator-resume"
+                    ),
+                    "next_audit_in_s": AUTO_APPROVE_HALT_AUDIT_S,
+                },
+            )
+        _AUTO_APPROVE_STATE.update({
+            "last_tick_at": now,
+            "last_error": reason,
+            "last_symbol": top,
+            "last_action": "halted",
+        })
+        return out
     else:
         try:
             refresh_status = await _refresh_auto_approve_signals(tf, candidates, now)
@@ -5451,12 +5550,20 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
         out["risk_triggers"] = trigger_state
         candidates = select_candidates()
 
+    #: 3.3.1 — a stale scan is one global fact about this tick, not five facts
+    #: about five symbols. Collected here and written as one audit row after
+    #: the loop; the per-symbol reasons still appear in the tick payload.
+    stale_blocked: list[dict] = []
+
     for snap in candidates:
         sym = str(snap.get("symbol") or "").upper()
         out["considered"] += 1
 
-        def refuse(reason: str, _sym: str = sym, **extra: Any) -> None:
+        def refuse(reason: str, _sym: str = sym, write_audit: bool = True,
+                   **extra: Any) -> None:
             out["refused"].append({"symbol": _sym, "reason": reason, **extra})
+            if not write_audit:
+                return
             audit(
                 "paper.order.auto-approve",
                 actor="auto-approve",
@@ -5474,17 +5581,26 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             scan_age_value = float(scan_age)
         else:
             scan_age_value = None
-        if current.get("stale"):
+        if current.get("stale") or (
+            scan_age_value is None
+            or scan_age_value < 0
+            or scan_age_value > QUEUE_SCAN_MAX_AGE_S
+        ):
             # Missing/future clocks are stale too; never let a missing age fall
-            # through to sizing or the order path.
-            reason = str(current.get("stale_reason") or "scan-too-old")
-            refuse(reason, scan_age_s=round(scan_age_value, 1) if scan_age_value is not None else None)
-            continue
-        if scan_age_value is None or scan_age_value < 0 or scan_age_value > MAX_SCAN_AGE_CEILING_S:
-            refuse(
-                "scan-too-old",
-                scan_age_s=round(scan_age_value, 1) if scan_age_value is not None else None,
+            # through to sizing or the order path. The reason is still in the
+            # tick payload; the journal gets one aggregated row below.
+            reason = (
+                str(current.get("stale_reason") or "scan-too-old")
+                if current.get("stale") else "scan-too-old"
             )
+            entry = {
+                "symbol": sym,
+                "reason": reason,
+                "scan_age_s": round(scan_age_value, 1) if scan_age_value is not None else None,
+            }
+            refuse(reason, write_audit=False,
+                   scan_age_s=entry["scan_age_s"])
+            stale_blocked.append(entry)
             continue
         if now - _AUTO_APPROVE_LAST.get(sym, 0.0) < AUTO_APPROVE_COOLDOWN_S:
             # Same candle, already attempted: the per-candle idempotency key
@@ -5565,6 +5681,27 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             refuse("submission-outcome-unknown")
         else:
             refuse(str(resp.get("error") or "rejected"))
+    if stale_blocked:
+        # One row for the whole tick: same number of facts, 1/5th of the noise.
+        # `ceiling_s` and `scan_refresh` are here because "why was every row
+        # stale" is answered by the cadence and by what the refresh attempt
+        # returned, not by the symbol name.
+        ages = [b["scan_age_s"] for b in stale_blocked if isinstance(b.get("scan_age_s"), (int, float))]
+        audit(
+            "paper.order.auto-approve",
+            actor="auto-approve",
+            result="blocked",
+            detail={
+                "tf": tf,
+                "reason": "scan-too-old",
+                "global": True,
+                "count": len(stale_blocked),
+                "symbols": [b["symbol"] for b in stale_blocked],
+                "max_scan_age_s": max(ages) if ages else None,
+                "ceiling_s": QUEUE_SCAN_MAX_AGE_S,
+                "scan_refresh": out["scan_refresh"],
+            },
+        )
     _AUTO_APPROVE_STATE.update({
         "last_tick_at": now,
         "considered": _AUTO_APPROVE_STATE["considered"] + out["considered"],
@@ -5623,7 +5760,7 @@ def _auto_approve_payload() -> dict:
         "tf": tf,
         "interval_s": AUTO_APPROVE_INTERVAL_S,
         "cooldown_s": AUTO_APPROVE_COOLDOWN_S,
-        "max_scan_age_s": MAX_SCAN_AGE_CEILING_S,
+        "max_scan_age_s": QUEUE_SCAN_MAX_AGE_S,
         "stats": dict(_AUTO_APPROVE_STATE),
     }
 

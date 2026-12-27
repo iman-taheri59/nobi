@@ -388,3 +388,114 @@ def test_concurrent_refresh_callers_share_one_scan(refresh_wired):
 
     asyncio.run(scenario())
     assert w.refresh_calls == ["15m"]
+
+
+# ------------- 3.3.1: the ceiling follows the cadence it must cover ------------- #
+def test_the_scan_age_ceiling_covers_the_bar_aligned_scan_period(monkeypatch):
+    """300 s against a bar-aligned 15m loop = the last two thirds of every
+    cycle refused. The ceiling must therefore be derived from the cadence:
+    production evidence was 3 996 `scan-too-old` out of 6 344 refusals."""
+    import main
+
+    monkeypatch.setenv("NBX_SCAN_LOOP_S", "300")
+    monkeypatch.setenv("NBX_SCAN_LOOP_TF", "15m")
+    monkeypatch.delenv("NBX_QUEUE_SCAN_MAX_AGE_S", raising=False)
+    ceiling = main.scan_age_ceiling()
+    assert ceiling >= 900, ceiling                      # one full 15m period
+    assert ceiling > main.SIGNALS_TTL_S
+    # ... and it is one number, not a second opinion: the queue reads this.
+    assert main.QUEUE_SCAN_MAX_AGE_S >= main.SIGNALS_TTL_S
+
+
+def test_a_scan_loop_that_is_off_keeps_the_documented_five_minutes(monkeypatch):
+    """With `NBX_SCAN_LOOP_S=0` the only refresher is `/api/signals` itself, so
+    the old 300 s calibration is still the right floor — not weakened, not
+    widened."""
+    import main
+
+    monkeypatch.setenv("NBX_SCAN_LOOP_S", "0")
+    monkeypatch.delenv("NBX_QUEUE_SCAN_MAX_AGE_S", raising=False)
+    assert main.scan_age_ceiling() == 300.0
+
+
+def test_an_explicit_ceiling_can_only_raise_the_derived_one(monkeypatch):
+    import main
+
+    monkeypatch.setenv("NBX_SCAN_LOOP_S", "300")
+    monkeypatch.setenv("NBX_SCAN_LOOP_TF", "15m")
+    monkeypatch.setenv("NBX_QUEUE_SCAN_MAX_AGE_S", "7200")
+    assert main.scan_age_ceiling() == 7200.0
+    monkeypatch.setenv("NBX_QUEUE_SCAN_MAX_AGE_S", "10")   # below the cadence
+    assert main.scan_age_ceiling() >= 900
+
+
+def test_a_plan_older_than_five_minutes_is_still_approvable_when_the_cadence_is_15m(
+    wired, monkeypatch,
+):
+    """The refusal that produced 63 % of production noise: age 700 s on a 15m
+    loop is *inside* one scan period, so it must not be `scan-too-old`."""
+    monkeypatch.setattr(wired.main, "QUEUE_SCAN_MAX_AGE_S", 1040.0)
+    wired.store.set_default("paper", now=1000.0)
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "key-" + sym,
+        "scan_age_s": 700.0, "max_scan_age_s": 1040.0, "stale": False,
+    }
+    out = asyncio.run(wired.main.auto_approve_tick("15m"))
+    assert out["placed"] == 2, out
+    assert out["refused"] == []
+
+
+def test_one_expired_candidate_does_not_starve_the_wholesale_refresh(refresh_wired):
+    """A refresh used to be all-or-nothing: one expired bar cancelled it for
+    every candidate, so the merely-stale rows were refused as well."""
+    w = refresh_wired
+    step = w.main.queue_policy.TF_SECONDS["15m"]
+    pool = w.cache["signals_by_tf"]["15m"]
+    pool["SOLIRT"] = {**_snap("SOLIRT")}
+    w.cache["signals_bars"]["15m"]["SOLIRT"] = w.bar - 2 * step   # expired
+    out = asyncio.run(w.main.auto_approve_tick("15m"))
+    assert out["scan_refresh"] == "refreshed", out
+    assert w.refresh_calls == ["15m"]
+    assert out["placed"] == 2, out
+    assert {r["symbol"] for r in out["refused"]} == {"SOLIRT"}
+    assert {r["reason"] for r in out["refused"]} == {"queue-signal-expired"}
+
+
+def test_an_armed_kill_switch_writes_one_row_not_one_per_candidate(refresh_wired):
+    """2 173 identical `kill-switch-armed` rows in 24 h on capoy.ir came from
+    one global condition being journaled once per symbol, per minute."""
+    w = refresh_wired
+    w.cache["signals_ts"]["15m"] = w.clock[0] - 30
+    w.monkeypatch.setattr(w.main, "_AUTO_APPROVE_HALT_AUDIT_AT", {})
+    w.main.risk.halted = True
+    w.main.risk.trigger_reasons = ["consecutive-stop-halt"]
+    first = asyncio.run(w.main.auto_approve_tick("15m"))
+    rows = [a for a in w.audits if a[0] == "paper.order.auto-approve"]
+    assert len(rows) == 1, rows
+    detail = rows[0][1]["detail"]
+    assert detail["global"] is True
+    assert detail["candidates"] == ["BTCIRT", "ETHIRT"]
+    assert first["placed"] == 0
+    assert [r["reason"] for r in first["refused"]] == ["kill-switch-armed,consecutive-stop-halt"]
+    # A second tick inside the throttle window adds nothing to the journal.
+    asyncio.run(w.main.auto_approve_tick("15m"))
+    assert len([a for a in w.audits if a[0] == "paper.order.auto-approve"]) == 1
+
+
+def test_a_stale_scan_is_journaled_once_per_tick_not_once_per_symbol(wired):
+    wired.store.set_default("paper", now=1000.0)
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "k",
+        "scan_age_s": 5000.0, "max_scan_age_s": 1040.0, "stale": True,
+        "stale_reason": "scan-too-old",
+    }
+    out = asyncio.run(wired.main.auto_approve_tick("15m"))
+    assert out["placed"] == 0
+    assert {r["reason"] for r in out["refused"]} == {"scan-too-old"}
+    assert len(out["refused"]) == 2                 # the payload keeps both rows
+    rows = [a for a in wired.audits if a[0] == "paper.order.auto-approve"]
+    assert len(rows) == 1, rows                      # the journal keeps one
+    detail = rows[0][1]["detail"]
+    assert detail["count"] == 2
+    assert detail["symbols"] == ["BTCIRT", "ETHIRT"]
+    assert detail["ceiling_s"] == wired.main.QUEUE_SCAN_MAX_AGE_S
