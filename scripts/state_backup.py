@@ -467,11 +467,22 @@ def _daily_backup(args: argparse.Namespace) -> int:
             write_status(args.output, {"ok": False,
                                        "error": f"{type(exc).__name__}: {exc}",
                                        "alert": alert})
+        # The human line always goes to stderr, even under --json: systemd writes
+        # stderr to the journal, and a failure that exists only inside a JSON blob
+        # is a failure nobody reads. `alert: not-configured` then gets its own line,
+        # because "the alert was skipped because no bot exists" is the one thing an
+        # operator must not have to infer from a JSON key.
+        print(message, file=sys.stderr)
+        if not alert.get("sent"):
+            print("   alert not delivered: "
+                  + ("Telegram not configured — set NBX_TELEGRAM_TOKEN and "
+                     "NBX_TELEGRAM_CHAT_ID in /etc/nobi/nobi.env"
+                     if alert.get("reason") == "not-configured"
+                     else f"{alert.get('reason')}"),
+                  file=sys.stderr)
         if args.json:
             print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}",
                               "alert": alert}, ensure_ascii=False))
-        else:
-            print(message, file=sys.stderr)
         return 1
 
     pruned_block = result.get("prune")

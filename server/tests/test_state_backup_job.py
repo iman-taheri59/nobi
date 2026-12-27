@@ -278,6 +278,35 @@ def test_a_failed_run_exits_non_zero_and_says_why(tmp_path, capsys, monkeypatch)
     assert alerts and "FAILED" in alerts[0]
 
 
+def test_a_failure_says_so_on_stderr_even_under_json(tmp_path, capsys, monkeypatch):
+    """journald gets stderr; a failure buried only in JSON is a failure nobody reads."""
+    monkeypatch.delenv("NBX_TELEGRAM_TOKEN", raising=False)
+    monkeypatch.delenv("NBX_TELEGRAM_CHAT_ID", raising=False)
+    code = sb.main(["backup", "--output", str(tmp_path / "backup"),
+                    "--journal", str(tmp_path / "a.db"),
+                    "--auth", str(tmp_path / "b.db"),
+                    "--live", str(tmp_path / "c.db"), "--json"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "FAILED" in err
+    assert "Telegram not configured" in err
+    assert "NBX_TELEGRAM_TOKEN" in err
+
+
+def test_a_missing_alert_channel_is_recorded_in_the_status_file(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("NBX_TELEGRAM_TOKEN", raising=False)
+    monkeypatch.delenv("NBX_TELEGRAM_CHAT_ID", raising=False)
+    out = tmp_path / "backup"
+    assert sb.main(["backup", "--output", str(out),
+                    "--journal", str(tmp_path / "a.db"),
+                    "--auth", str(tmp_path / "b.db"),
+                    "--live", str(tmp_path / "c.db"), "--json"]) == 1
+    capsys.readouterr()
+    status = json.loads((out / "backup-state.json").read_text(encoding="utf-8"))
+    assert status["ok"] is False
+    assert status["alert"]["reason"] == "not-configured"
+
+
 def test_a_failed_verification_fails_the_run(tmp_path, capsys, monkeypatch):
     """A verified-then-broken archive must not be reported as a good night."""
     journal, auth, live = _three(tmp_path)
