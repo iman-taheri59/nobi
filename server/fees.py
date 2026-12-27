@@ -62,7 +62,11 @@ PUBLISHED: dict[str, dict[str, dict[str, float]]] = {
     "vip6": {"USDT": {"maker": 0.00060, "taker": 0.00090}, "IRT": {"maker": 0.00080, "taker": 0.00135}},
 }
 
-#: The four numbers actually charged, before any environment override.
+#: The four numbers actually charged before any environment override: **the
+#: published base tier** (30-day volume < 100 M toman), i.e. 0.10 %/0.13 % on the
+#: USDT book and 0.25 %/0.25 % on the toman book. An operator on a higher tier
+#: replaces them with `NBX_FEE_*`; leaving them unset is a deliberate statement
+#: that the account is still on the base tier, and `defaulted()` says so.
 DEFAULTS: dict[str, dict[str, float]] = {
     market: dict(roles) for market, roles in PUBLISHED["base"].items()
 }

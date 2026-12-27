@@ -82,11 +82,17 @@ except ValueError:
 #: half-size exit still add up to one entry and one exit), so the total is
 #: simply 2 × FEE_PCT regardless of how the exit is split.
 #:
-#: This is the **default** (USDT taker) rate. Every resolved row is charged the
-#: rate of its own quote market through `fees.round_trip_pct(market)` and stores
-#: that value in `fee_pct`, because Nobitex charges 0.25 %/leg on the toman book
-#: and 0.13 %/leg on the USDT book at the base tier. A single constant for both
-#: markets was wrong in both directions.
+#: This is the **default** — the published base tier on the USDT book: 0.13 % per
+#: leg, 0.26 % round trip (Nobitex `base`, < 100 M toman of 30-day volume). Every
+#: resolved row is charged the rate of its own quote market through
+#: `fees.round_trip_pct(market)` and stores that value in `fee_pct`, because the
+#: toman book pays 0.25 %/leg at the same tier. A single constant for both markets
+#: was wrong in both directions.
+#:
+#: Kept as an import-time snapshot for reporting; the *charge* reads the live
+#: value from `fees` at call time, so an operator who sets the four rates in the
+#: environment (or a what-if that calls `fees.configure`) is never billed the
+#: default by accident.
 FEE_ROUND_TRIP_PCT = round(2 * FEE_PCT * 100, 4)
 
 #: ADR-0051: alternative stop multipliers evaluated in the shadow table only.
@@ -638,7 +644,7 @@ def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
     # Round-trip fee in percent. `None` keeps the documented USDT default so
     # older callers and tests stay byte-identical; a resolver passes the rate of
     # the row's own market.
-    fee = FEE_ROUND_TRIP_PCT if fee_pct is None else float(fee_pct)
+    fee = fees.round_trip_pct() if fee_pct is None else float(fee_pct)
     stop = entry - stop_dist
     tp1 = entry + stop_dist * TP1_R
     tp2 = entry + stop_dist * TP2_R

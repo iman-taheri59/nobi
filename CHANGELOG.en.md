@@ -15,6 +15,8 @@
 - **Configuration: four rates, no tier.** `NBX_FEE_USDT_TAKER` /
   `NBX_FEE_USDT_MAKER` / `NBX_FEE_IRT_TAKER` / `NBX_FEE_IRT_MAKER` set each cell
   directly (a fraction of notional, e.g. `0.0011` for 0.11 %). There is
+  **every rate defaults to the published `base` row** (USDT 0.10/0.13, IRT
+  0.25/0.25), so a stock install charges the base-tier fee. There is
   deliberately no tier setting: the tier follows the account's 30-day volume and
   moves daily, so the operator writes down the rate actually charged. The
   published seven-tier table remains reference only (`fees.PUBLISHED` /

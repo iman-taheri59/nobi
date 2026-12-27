@@ -53,6 +53,40 @@ def test_the_defaults_are_the_published_base_row():
     assert fees.per_leg(fees.DEFAULT_MARKET) == pytest.approx(fees.FEE_PCT)
 
 
+def test_the_out_of_box_rates_are_exactly_the_published_base_tier():
+    """Nothing configured ⇒ the base tier, not an old flat 0.2 % per leg."""
+    base = fees.PUBLISHED["base"]
+    assert fees.rates() == base
+    assert fees.per_leg("USDT", "maker") == pytest.approx(0.0010)   # 0.10 %
+    assert fees.per_leg("USDT", "taker") == pytest.approx(0.0013)   # 0.13 %
+    assert fees.per_leg("IRT", "maker") == pytest.approx(0.0025)    # 0.25 %
+    assert fees.per_leg("IRT", "taker") == pytest.approx(0.0025)    # 0.25 %
+    # Every charge point agrees with that row.
+    assert base["USDT"]["taker"] == pytest.approx(fees.FEE_PCT)
+    journal_default = journal.FEE_ROUND_TRIP_PCT
+    assert journal_default == pytest.approx(0.26)
+    assert base["USDT"]["taker"] == pytest.approx(paper_trading.FEE_PCT)
+    assert settings_view_fee()["values"]["rates"] == base
+
+
+def settings_view_fee():
+    import settings_view
+
+    return settings_view.fee_schedule()
+
+
+def test_the_journal_fallback_is_the_base_tier_then_follows_the_rates():
+    """A row with no explicit fee is charged the configured USDT round trip."""
+    import inspect
+
+    src = inspect.getsource(journal.simulate_long)
+    assert "fees.round_trip_pct()" in src          # live value, not a snapshot
+    journal_default = journal.FEE_ROUND_TRIP_PCT
+    assert journal_default == pytest.approx(fees.round_trip_pct())
+    fees.configure(overrides={"USDT_TAKER": 0.0011})
+    assert fees.round_trip_pct() == pytest.approx(0.22)   # both legs are taker
+
+
 def test_the_two_markets_are_not_charged_the_same():
     assert fees.round_trip_pct("USDT") == pytest.approx(0.26)
     assert fees.round_trip_pct("IRT") == pytest.approx(0.50)
