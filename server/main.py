@@ -5129,6 +5129,13 @@ _AUTO_APPROVE_STATE: dict[str, Any] = {
     "last_error": None,
     "last_symbol": None,
     "last_action": "off",
+    #: 3.3.1 — ``last_error`` keeps only the final refusal of the final tick, so a
+    #: code that dominated a whole session was invisible while one unlucky symbol
+    #: wrote the last sentence (production: 63 % ``scan-too-old`` read as a single
+    #: ``queue-signal-expired`` line). Count every code instead. These counters are
+    #: process-local and reset on restart, so ``counters_since`` ships with them.
+    "refused_by_reason": {},
+    "counters_since": None,
 }
 
 AUTO_INTERVAL_S = max(5.0, float(os.getenv("NBX_AUTO_INTERVAL_S", "60")))
@@ -5702,6 +5709,22 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
                 "scan_refresh": out["scan_refresh"],
             },
         )
+    by_reason = _AUTO_APPROVE_STATE.get("refused_by_reason")
+    if not isinstance(by_reason, dict):
+        by_reason = {}
+    for item in out["refused"]:
+        code = item.get("reason") if isinstance(item, dict) else None
+        if not isinstance(code, str):
+            continue
+        code = code.strip()[:120]
+        if not code:
+            continue
+        by_reason[code] = int(by_reason.get(code) or 0) + 1
+    # Bounded like every other projection here: a new failure mode must not grow
+    # the payload without limit. The heaviest codes survive, which is the question
+    # the reader asks.
+    if len(by_reason) > 24:
+        by_reason = dict(sorted(by_reason.items(), key=lambda kv: kv[1], reverse=True)[:24])
     _AUTO_APPROVE_STATE.update({
         "last_tick_at": now,
         "considered": _AUTO_APPROVE_STATE["considered"] + out["considered"],
@@ -5710,6 +5733,8 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
         "last_error": (out["refused"][-1]["reason"] if out["refused"] else None),
         "last_symbol": (out["refused"][-1]["symbol"] if out["refused"] else (candidates[0].get("symbol") if out["placed"] else None)),
         "last_action": ("placed" if out["placed"] else ("refused" if out["refused"] else "idle")),
+        "refused_by_reason": by_reason,
+        "counters_since": _AUTO_APPROVE_STATE.get("counters_since") or now,
     })
     return out
 

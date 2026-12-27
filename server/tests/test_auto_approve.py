@@ -499,3 +499,79 @@ def test_a_stale_scan_is_journaled_once_per_tick_not_once_per_symbol(wired):
     assert detail["count"] == 2
     assert detail["symbols"] == ["BTCIRT", "ETHIRT"]
     assert detail["ceiling_s"] == wired.main.QUEUE_SCAN_MAX_AGE_S
+
+
+# ---------------------------------------------------------------------------
+# 3.3.1 — the refusal histogram. `last_error` keeps only the final refusal of
+# the final tick, which is how a 63 %-of-attempts code stayed invisible.
+# ---------------------------------------------------------------------------
+
+def test_every_refused_attempt_is_counted_under_its_code(wired):
+    wired.store.set_default("paper", now=1000.0)
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "k",
+        "scan_age_s": 5000.0, "max_scan_age_s": 1040.0, "stale": True,
+        "stale_reason": "scan-too-old",
+    }
+    asyncio.run(wired.main.auto_approve_tick("15m"))
+    stats = wired.main._AUTO_APPROVE_STATE
+    # Two candidates, both refused for the same code: the histogram counts
+    # attempts, the journal counts one row (asserted elsewhere).
+    assert stats["refused_by_reason"] == {"scan-too-old": 2}, stats
+    assert stats["refused"] == 2
+    assert isinstance(stats["counters_since"], (int, float))
+    assert stats["counters_since"] > 0
+
+
+def test_a_dominant_reason_is_not_overwritten_by_a_later_one(wired):
+    """The production shape: many `scan-too-old`, then one late code. The old
+    `last_error` field reports only the late one, which is why the dominant
+    condition could not be read from the dashboard."""
+    wired.store.set_default("paper", now=1000.0)
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "k",
+        "scan_age_s": 5000.0, "max_scan_age_s": 1040.0, "stale": True,
+        "stale_reason": "scan-too-old",
+    }
+    asyncio.run(wired.main.auto_approve_tick("15m"))
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "k",
+        "scan_age_s": 200.0, "max_scan_age_s": 1040.0, "stale": False,
+    }
+    wired.calls.clear()
+    wired.main._AUTO_LAST.clear()          # let the same candle be attempted again
+    asyncio.run(wired.main.auto_approve_tick("15m"))
+    stats = wired.main._AUTO_APPROVE_STATE
+    by_reason = stats["refused_by_reason"]
+    assert by_reason.get("scan-too-old") == 2, by_reason
+    # The counted history is a superset of the single "last" sentence.
+    assert stats["last_error"] in by_reason or stats["last_error"] is None, stats
+
+
+def test_the_histogram_is_bounded_and_keeps_the_heaviest_codes(wired):
+    wired.store.set_default("off", now=1000.0)
+    seeded = {f"code-{i:02d}": i + 1 for i in range(30)}
+    wired.main._AUTO_APPROVE_STATE["refused_by_reason"] = dict(seeded)
+    wired.main._queue_context = lambda sym, tf, side="buy": {
+        "ok": True, "symbol": sym, "tf": tf, "signal_key": "k",
+        "scan_age_s": 5000.0, "max_scan_age_s": 1040.0, "stale": True,
+        "stale_reason": "code-00",
+    }
+    wired.store.set_default("paper", now=1000.0)
+    asyncio.run(wired.main.auto_approve_tick("15m"))
+    by_reason = wired.main._AUTO_APPROVE_STATE["refused_by_reason"]
+    assert len(by_reason) <= 24, len(by_reason)
+    assert "code-29" in by_reason            # the heaviest survive
+    assert "code-01" not in by_reason        # the lightest are dropped first
+
+
+def test_the_payload_carries_the_histogram_and_the_start_stamp(wired):
+    wired.main._AUTO_APPROVE_STATE.update({
+        "refused_by_reason": {"scan-too-old": 7}, "counters_since": 1234.0,
+    })
+    payload = wired.main._auto_approve_payload()
+    assert payload["stats"]["refused_by_reason"] == {"scan-too-old": 7}
+    assert payload["stats"]["counters_since"] == 1234.0
+    # The counters are process-local; the payload still publishes the switch and
+    # the ceiling it acts on, so a reader never has to guess either.
+    assert payload["max_scan_age_s"] == wired.main.QUEUE_SCAN_MAX_AGE_S

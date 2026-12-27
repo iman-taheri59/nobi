@@ -520,8 +520,55 @@
       // Engine daily_pnl is not a reconciled day/session ledger. Never show a
       // green automatic daily-stop guarantee from this raw scalar.
       const daily=rs && typeof rs.dailyPnl==='number' && Number.isFinite(rs.dailyPnl)?rs.dailyPnl:null;
+      // 3.3.1 — "Armed" was the whole answer this page gave. The server already
+      // returns *which* latches are armed and *when* they expire; without them an
+      // operator cannot tell a 48-hour consecutive-stop cooldown from a weekly
+      // halt, and the only way to see the expiry was to call /api/risk/state by
+      // hand. Unknown stays "unknown": a browser-local book does not carry these
+      // fields, so a missing value is never rendered as off.
+      const i18n=(fa,en)=>({fa,en});
+      const finiteNum=v=>typeof v==='number' && Number.isFinite(v);
+      const isoStamp=v=>finiteNum(v) && v>0 ? new Date(v*1000).toISOString().replace('.000Z','Z') : null;
+      const untilRow=v=>{
+        const iso=isoStamp(v);
+        if(iso===null) return {v:i18n('—','—'),ok:null};
+        const hours=(v*1000-Date.now())/3600000;
+        if(!Number.isFinite(hours)) return {v:i18n(iso,iso),ok:null};
+        if(hours<=0) return {v:i18n('منقضی شد · '+iso,'expired · '+iso),ok:true};
+        const text=(LANG==='fa'?'تا ':'until ')+iso+' · '+hours.toFixed(1)+(LANG==='fa'?' ساعت مانده':' h left');
+        return {v:i18n(text,text),ok:false};
+      };
+      const reasons=rs && Array.isArray(rs.triggerReasons)
+        ? rs.triggerReasons.filter(x=>typeof x==='string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(x)) : null;
+      const reasonRow=reasons===null
+        ? {v:i18n('نامشخص','unknown'),ok:null}
+        : reasons.length
+          ? {v:i18n(reasons.join(' + '),reasons.join(' + ')),ok:false}
+          : {v:i18n('بدون علت ثبت‌شده','no recorded reason'),ok:h===false?true:null};
+      const cooldownRow=untilRow(rs && rs.consecutiveCooldownUntil);
+      const weeklyOn=rs && typeof rs.weeklyHalt==='boolean' ? rs.weeklyHalt : null;
+      const dailyRaw=rs ? rs.dailyHaltUntil : undefined;
+      const dailyActive=finiteNum(dailyRaw) && dailyRaw>0;
+      const dailyUntil=dailyActive ? untilRow(dailyRaw) : null;
+      let dailyRow;
+      if(!rs || (weeklyOn===null && !dailyActive)) dailyRow={v:i18n('نامشخص','unknown'),ok:null};
+      else if(weeklyOn===true) dailyRow={v:i18n('توقف هفتگی فعال','weekly halt active'),ok:false};
+      else if(dailyUntil) dailyRow=dailyUntil;
+      else dailyRow={v:i18n('غیرفعال','off'),ok:true};
+      const tier=rs && finiteNum(rs.riskTier) ? rs.riskTier : null;
+      const tierMult=rs && finiteNum(rs.riskTierMultiplier) ? rs.riskTierMultiplier : null;
+      const effective=rs && finiteNum(rs.effectiveRiskPct) ? rs.effectiveRiskPct : null;
+      const tierRow=tier===null
+        ? {v:i18n('نامشخص','unknown'),ok:null}
+        : {v:i18n((tier===0?'عادی':'کاهش‌یافته ×'+tierMult)+(effective===null?'':' · ریسک مؤثر '+effective+'%'),
+                  (tier===0?'normal':'reduced ×'+tierMult)+(effective===null?'':' · effective risk '+effective+'%')),
+           ok:tier===0?true:false};
       kills.length=0;kills.push(
         {n:{fa:'توقف ورود جدید',en:'New-entry halt'},v:same(h===null?(LANG==='fa'?'نامشخص':'unknown'):h?(LANG==='fa'?'مسلح':'Armed'):(LANG==='fa'?'غیرفعال':'Off')),ok:h===null?null:!h},
+        {n:i18n('علت توقف','Halt reason'),v:reasonRow.v,ok:reasonRow.ok},
+        {n:i18n('توقف متوالی تا','Consecutive-stop until'),v:cooldownRow.v,ok:cooldownRow.ok},
+        {n:i18n('توقف روزانه / هفتگی','Daily / weekly halt'),v:dailyRow.v,ok:dailyRow.ok},
+        {n:i18n('ردهٔ ریسک','Risk tier'),v:tierRow.v,ok:tierRow.ok},
         {n:{fa:'PnL خام موتور؛ روز تطبیق‌نیافته',en:'Raw engine P&L; day unreconciled'},v:same(daily===null?'—':window.NBXDisplay.percent(daily,2)),ok:null},
         {n:{fa:'خوراک بازار؛ نه سلامت کنترل‌ها',en:'Market feed; not control health'},v:same(up.ok===true?(LANG==='fa'?'پاسخ موفق گزارش شد':'successful read reported'):up.ok===false?(LANG==='fa'?'خطای خوراک گزارش شد':'feed failure reported'):(LANG==='fa'?'نامشخص':'unknown')),ok:up.ok===true?true:up.ok===false?false:null}
       );
