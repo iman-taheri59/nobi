@@ -1,16 +1,21 @@
 """The fee schedule is configurable per market, and it is charged per market.
 
 Nobitex charges a per-leg fee that depends on the quote market (تومانی/IRT vs
-تتری/USDT), on maker vs taker, and on the account's 30-day volume tier. The
-repository used to charge one flat 0.2 % for everything, which overstated the
-USDT book by 35 % and understated the toman book by 25 % — a backtest and a
-broker that disagree about the fee produce a profit factor nobody can reproduce.
+تتری/USDT) and on maker vs taker. The repository used to charge one flat 0.2 %
+for everything, which overstated the USDT book by 35 % and understated the toman
+book by 25 % — a backtest and a broker that disagree about the fee produce a
+profit factor nobody can reproduce.
 
-These tests pin the transcribed schedule, the override precedence, the input
-validation, and the two places that actually charge it (the journal resolver and
-the paper broker).
+The published schedule moves with the account's 30-day volume, but **the tier is
+not a setting here**: the operator sets the four rates directly
+(`NBX_FEE_USDT_TAKER` and friends). These tests pin the transcribed table (as
+reference), the four live rates, the override precedence, the input validation,
+and the two places that actually charge the fee (the journal resolver and the
+paper broker).
 """
 from __future__ import annotations
+
+import inspect
 
 import pandas as pd
 import pytest
@@ -29,23 +34,26 @@ def _restore_fee_state():
 
 
 def test_the_published_schedule_is_transcribed_exactly():
-    table = fees.tier_table()
-    assert tuple(table) == fees.TIER_NAMES
+    table = fees.published_schedule()
     assert table["base"] == {"USDT": {"maker": 0.0010, "taker": 0.0013},
-                             "IRT": {"maker": 0.0025, "taker": 0.0025}}
+                            "IRT": {"maker": 0.0025, "taker": 0.0025}}
     assert table["vip6"] == {"USDT": {"maker": 0.00060, "taker": 0.00090},
                              "IRT": {"maker": 0.00080, "taker": 0.00135}}
-    # Monotone in the tier: a higher volume tier never costs more.
+    # A higher volume tier never costs more, on either book.
     for market in fees.MARKETS:
         for role in fees.ROLES:
-            rates = [table[tier][market][role] for tier in fees.TIER_NAMES]
+            rates = [row[market][role] for row in table.values()]
             assert rates == sorted(rates, reverse=True)
 
 
-def test_the_two_markets_are_not_charged_the_same():
-    fees.configure(tier="base", overrides={})
+def test_the_defaults_are_the_published_base_row():
+    assert fees.PUBLISHED["base"] == fees.DEFAULTS
     assert fees.per_leg("USDT") == pytest.approx(0.0013)
     assert fees.per_leg("IRT") == pytest.approx(0.0025)
+    assert fees.per_leg(fees.DEFAULT_MARKET) == pytest.approx(fees.FEE_PCT)
+
+
+def test_the_two_markets_are_not_charged_the_same():
     assert fees.round_trip_pct("USDT") == pytest.approx(0.26)
     assert fees.round_trip_pct("IRT") == pytest.approx(0.50)
     # Maker entries are cheaper on the USDT book, equal on the toman book.
@@ -53,65 +61,93 @@ def test_the_two_markets_are_not_charged_the_same():
     assert fees.round_trip_pct("IRT", entry_role="maker", exit_role="taker") == pytest.approx(0.50)
 
 
-def test_the_tier_moves_every_cell_at_once():
-    fees.configure(tier="vip2", overrides={})
-    assert fees.per_leg("USDT") == pytest.approx(0.0011)
-    assert fees.per_leg("IRT") == pytest.approx(0.0019)
-    assert "tier=vip2" in fees.FEE_SOURCE
-    assert fees.describe()["tier"] == "vip2"
+def test_there_is_no_tier_knob():
+    """The tier is the exchange's business; only the rates are ours."""
+    params = inspect.signature(fees.configure).parameters
+    assert "tier" not in params
+    assert "verified" not in params
+    described = fees.describe()
+    assert "tier" not in described
+    assert "tier_verified" not in described
+    # Nothing in the public surface names a tier, and the published table is
+    # reachable only as reference data.
+    assert set(described["env"]) == {"NBX_FEE_USDT_TAKER", "NBX_FEE_USDT_MAKER",
+                                     "NBX_FEE_IRT_TAKER", "NBX_FEE_IRT_MAKER"}
+    assert fees.published_schedule()["vip6"]["USDT"]["taker"] == pytest.approx(0.0009)
 
 
-def test_a_single_cell_override_wins_over_the_tier_row():
-    fees.configure(tier="base", overrides={"USDT_TAKER": 0.0005})
+def test_all_four_rates_start_defaulted_and_clearing_them_says_so():
+    assert fees.defaulted() == ["IRT_MAKER", "IRT_TAKER", "USDT_MAKER", "USDT_TAKER"]
+    assert fees.FEE_ACCOUNT_TIER_VERIFIED is False
+    assert fees.FEE_SOURCE.endswith(":defaults")
+
+    fees.configure(overrides={"USDT_TAKER": 0.0011})
+    # Only that cell stops being a default; the other three still are, because the
+    # operator has not written their rates down yet.
+    assert fees.defaulted() == ["IRT_MAKER", "IRT_TAKER", "USDT_MAKER"]
+
+    fees.configure(overrides={"USDT_TAKER": 0.0011, "USDT_MAKER": 0.0009,
+                              "IRT_TAKER": 0.0019, "IRT_MAKER": 0.0015})
+    assert fees.defaulted() == []
+    assert fees.FEE_ACCOUNT_TIER_VERIFIED is True
+    assert fees.FEE_SOURCE.endswith(":custom")
+
+
+def test_a_single_cell_override_moves_only_that_cell():
+    fees.configure(overrides={"USDT_TAKER": 0.0005})
     assert fees.per_leg("USDT") == pytest.approx(0.0005)
     assert fees.per_leg("USDT", "maker") == pytest.approx(0.0010)   # untouched
     assert fees.per_leg("IRT") == pytest.approx(0.0025)             # untouched
-    assert "USDT_TAKER" in fees.FEE_SOURCE
+    assert "USDT_TAKER" in fees.describe()["overrides"]
 
 
-@pytest.mark.parametrize("bad", ["0.5", "-0.001", "abc", "1e9"])
+def test_configure_merges_and_reset_clears(monkeypatch):
+    monkeypatch.delenv("NBX_FEE_USDT_TAKER", raising=False)
+    fees.configure(overrides={"USDT_TAKER": 0.0010})
+    fees.configure(overrides={"IRT_TAKER": 0.0019})
+    assert fees.per_leg("USDT") == pytest.approx(0.0010)   # the first override survives
+    assert fees.per_leg("IRT") == pytest.approx(0.0019)
+    fees.reset()
+    assert fees.per_leg("USDT") == pytest.approx(0.0013)
+    assert fees.per_leg("IRT") == pytest.approx(0.0025)
+
+
+def test_the_environment_sets_the_rates_and_reset_rereads_it(monkeypatch):
+    monkeypatch.setenv("NBX_FEE_USDT_TAKER", "0.0011")
+    monkeypatch.setenv("NBX_FEE_IRT_MAKER", "0.0015")
+    fees.reset()
+    assert fees.per_leg("USDT") == pytest.approx(0.0011)
+    assert fees.per_leg("IRT", "maker") == pytest.approx(0.0015)
+    assert "IRT_MAKER" not in fees.defaulted()
+    assert "USDT_MAKER" in fees.defaulted()
+
+
+@pytest.mark.parametrize("bad", ["0.5", "-0.001", "abc", "1e9", "nan", "inf"])
 def test_an_impossible_rate_is_refused_and_the_previous_one_kept(bad):
     before = fees.per_leg("USDT")
     fees.configure(overrides={"USDT_TAKER": bad})
     assert fees.per_leg("USDT") == pytest.approx(before)
 
 
-def test_an_unknown_tier_keeps_the_current_one():
-    fees.configure(tier="vip3", overrides={})
-    fees.configure(tier="platinum")
-    assert fees.describe()["tier"] == "vip3"
+@pytest.mark.parametrize("bad", ["0.5", "-0.001", "abc"])
+def test_an_impossible_environment_rate_keeps_the_default(monkeypatch, bad):
+    monkeypatch.setenv("NBX_FEE_IRT_TAKER", bad)
+    fees.reset()
+    assert fees.per_leg("IRT") == pytest.approx(0.0025)
 
 
-def test_verification_is_reported_not_assumed():
-    fees.configure(verified=False)
-    assert fees.describe()["tier_verified"] is False
-    assert "unverified" in fees.FEE_SOURCE
-    fees.configure(verified=True)
-    assert fees.describe()["tier_verified"] is True
-    assert "unverified" not in fees.FEE_SOURCE
-
-
-@pytest.mark.parametrize("symbol,contract,expected", [
-    ("BTCIRT", None, "IRT"),
-    ("BTCUSDT", None, "USDT"),
-    ("ETHIRT", None, "IRT"),
-    ("TON", None, "USDT"),          # unknown suffix falls back to the USDT book
-    ("BTCIRT", "USDT", "USDT"),     # the stored contract wins when it names a market
-    (None, None, "USDT"),
-])
-def test_market_of_reads_the_symbol_then_the_contract(symbol, contract, expected):
-    assert fees.market_of(symbol, contract) == expected
-
-
-def test_per_leg_follows_the_symbol_so_a_call_site_needs_no_market():
-    assert fees.per_leg(symbol="BTCIRT") == pytest.approx(fees.per_leg("IRT"))
-    assert fees.per_leg(symbol="AAAUSDT") == pytest.approx(fees.per_leg("USDT"))
+def test_an_unknown_market_or_role_override_is_ignored():
+    fees.configure(overrides={"XRP_TAKER": 0.001, "USDT_TIER": 0.001})
+    assert fees.per_leg("USDT") == pytest.approx(0.0013)
+    assert fees.per_leg("IRT") == pytest.approx(0.0025)
 
 
 def test_the_paper_broker_charges_the_market_of_the_symbol(monkeypatch):
     monkeypatch.setattr(paper_trading, "FEE_PCT", fees.FEE_PCT, raising=True)
     assert paper_trading._fee_pct("BTCUSDT") == pytest.approx(0.0013)
     assert paper_trading._fee_pct("BTCIRT") == pytest.approx(0.0025)
+    fees.configure(overrides={"IRT_TAKER": 0.0019})
+    assert paper_trading._fee_pct("BTCIRT") == pytest.approx(0.0019)
 
 
 def test_a_module_level_override_still_wins(monkeypatch):
@@ -119,6 +155,13 @@ def test_a_module_level_override_still_wins(monkeypatch):
     monkeypatch.setattr(paper_trading, "FEE_PCT", 0.0)
     assert paper_trading._fee_pct("BTCIRT") == 0.0
     assert paper_trading._fee_pct("BTCUSDT") == 0.0
+
+
+def test_the_broker_falls_back_to_the_configured_rate_when_the_default_moves(monkeypatch):
+    """`paper_trading.FEE_PCT` is only an override when it differs from `fees`."""
+    fees.configure(overrides={"USDT_TAKER": 0.0011})
+    monkeypatch.setattr(paper_trading, "FEE_PCT", fees.FEE_PCT, raising=True)
+    assert paper_trading._fee_pct("BTCUSDT") == pytest.approx(0.0011)
 
 
 def _df(n=400, start=1_700_000_000, px=100.0):
@@ -163,12 +206,19 @@ def test_the_resolver_stamps_each_symbol_with_its_own_market(tmp_path):
     assert stored["BBBIRT"] == pytest.approx(0.50)
 
 
-def test_the_settings_view_publishes_the_schedule_without_writing_it():
+def test_the_settings_view_publishes_the_rates_without_writing_them():
     import settings_view
 
     block = settings_view.fee_schedule()
-    assert block["values"]["tier"] in fees.TIER_NAMES
     assert block["values"]["rates"]["USDT"]["taker"] == pytest.approx(0.0013)
+    assert block["values"]["round_trip_pct"] == {"USDT": 0.26, "IRT": 0.5}
+    assert block["values"]["default_market"] == "USDT"
     assert block["pricing_url"].startswith("https://nobitex.ir/pricing")
-    assert "NBX_FEE_TIER" in block["env"]
+    assert "NBX_FEE_USDT_TAKER" in block["env"]
+    assert not any("TIER" in name for name in block["env"])
+    assert block["defaulted"] == ["IRT_MAKER", "IRT_TAKER", "USDT_MAKER", "USDT_TAKER"]
     assert block["source"]
+
+    fees.configure(overrides={"USDT_TAKER": 0.0011})
+    assert settings_view.fee_schedule()["values"]["rates"]["USDT"]["taker"] == pytest.approx(0.0011)
+    assert settings_view.fee_schedule()["defaulted"] == ["IRT_MAKER", "IRT_TAKER", "USDT_MAKER"]

@@ -6,28 +6,34 @@
 
 - **Fees are per-market and configurable:** Nobitex does not charge a flat rate.
   The per-leg fee depends on the quote market (toman/USDT), on maker vs taker,
-  and on the 30-day volume tier. The official schedule is transcribed in
+  and on the 30-day volume tier — and **only the rates** are configurable, not
+  the tier. The official schedule is transcribed in
   `server/fees.py` (source: `https://nobitex.ir/pricing/`, 2026-12-27): USDT
   base 0.10 % maker / 0.13 % taker, IRT 0.25 % either way, plus six VIP tiers.
   The previous `FEE_PCT = 0.002` was wrong in **both** directions (35 % too high
   for the USDT book, 25 % too low for the toman book).
-- **Configuration:** `NBX_FEE_TIER` (base…vip6) selects a whole row;
-  `NBX_FEE_USDT_TAKER` / `NBX_FEE_USDT_MAKER` / `NBX_FEE_IRT_TAKER` /
-  `NBX_FEE_IRT_MAKER` override a single cell (a negotiated rate, a promotion, or
-  a what-if run); `NBX_FEE_TIER_VERIFIED=1` marks the tier as confirmed. Any
-  invalid value (negative, non-finite, ≥ 5 %) is refused with a warning and the
-  previous value kept.
+- **Configuration: four rates, no tier.** `NBX_FEE_USDT_TAKER` /
+  `NBX_FEE_USDT_MAKER` / `NBX_FEE_IRT_TAKER` / `NBX_FEE_IRT_MAKER` set each cell
+  directly (a fraction of notional, e.g. `0.0011` for 0.11 %). There is
+  deliberately no tier setting: the tier follows the account's 30-day volume and
+  moves daily, so the operator writes down the rate actually charged. The
+  published seven-tier table remains reference only (`fees.PUBLISHED` /
+  `published_schedule()`). Any invalid value (negative, non-finite, ≥ 5 %) is
+  refused with a warning and the previous value kept; `fees.defaulted()` says
+  which rates are still the published base figure.
 - **Charged, not just declared:** the journal takes each row's fee from that
   symbol's quote market and stores it in the row's own `fee_pct`
   (`simulate_long(fee_pct=…)`); the paper broker charges the order symbol's
   market; the browser bundle models the USDT rate for its backend-free preview.
-- **Visibility:** `/api/settings` now returns a `fees` block with the live
-  rates, the full seven-tier table, a `source` (tier plus transcription date)
-  and `tier_verified`. There is deliberately no runtime write: the tier follows
-  30-day volume, so changing it is an env change — which keeps `config_hash` and
-  every backtest/live comparison meaningful.
-- **Tests:** `server/tests/test_fee_schedule.py` (22 tests) pins the published
-  schedule, override precedence, validation, symbol→market detection, and the
+- **Visibility:** `/api/settings` now returns a `fees` block with the four live
+  rates, each market's round-trip percent, `defaulted` (which rates are still the
+  base figure), a `source` and the `pricing_url`. There is deliberately no
+  runtime write: the rate follows the account's tier, so changing it is an env
+  change — which keeps `config_hash` and every backtest/live comparison
+  meaningful.
+- **Tests:** `server/tests/test_fee_schedule.py` (21 tests) pins the published
+  schedule (as reference), the absence of a tier key, override precedence, env
+  re-read, validation, symbol→market detection, and the
   actual charge in journal and broker; four earlier tests that hardcoded 0.4 %
   now derive the number from the same table so the next schedule change does not
   break them.

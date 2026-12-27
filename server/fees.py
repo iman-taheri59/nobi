@@ -1,15 +1,16 @@
-"""The one place a trading fee is written down — now per market and per role.
+"""The one place a trading fee is written down — per market, set directly.
 
 Before this module the paper broker, the backtester, the allocation route and the
 browser bundle each charged the same flat 0.2 % per leg. Nobitex does not charge
-a flat rate: the fee depends on **the quote market** (تومانی/IRT vs تتری/USDT),
-on **maker vs taker**, and on the **30-day volume tier**, which changes daily.
+a flat rate: the fee depends on **the quote market** (تومانی/IRT vs تتری/USDT)
+and on **maker vs taker**.
 
-The schedule below was transcribed from <https://nobitex.ir/pricing/> on
-2026-12-27 (per-leg, as a fraction of notional):
+For reference, the published schedule (per-leg, fraction of notional,
+<https://nobitex.ir/pricing/>, transcribed 2026-12-27). ``PUBLISHED["base"]`` is
+what this module defaults to:
 
 ===========  =============  =============  ============  ============
-tier         IRT maker      IRT taker      USDT maker    USDT taker
+volume tier  IRT maker      IRT taker      USDT maker    USDT taker
 ===========  =============  =============  ============  ============
 base         0.25 %         0.25 %         0.10 %        0.13 %
 vip1         0.17 %         0.20 %         0.095 %       0.12 %
@@ -20,25 +21,22 @@ vip5         0.09 %         0.145 %        0.065 %       0.095 %
 vip6         0.08 %         0.135 %        0.06 %        0.09 %
 ===========  =============  =============  ============  ============
 
-Configuration, all optional and read once at import (``configure()`` re-reads):
+The tier is decided by the account's 30-day volume, on the exchange's own
+schedule. **There is deliberately no tier setting here:** the operator reads the
+four numbers off the panel (or off the table above) and sets them. One knob per
+number, and no indirection between "which tier am I" and "which rate is actually
+charged".
 
-- ``NBX_FEE_TIER`` — ``base``, ``vip1`` … ``vip6``. Selects the whole row. The
-  tier is decided by the account's 30-day volume, so an operator whose volume
-  grows must move this number; nothing here can discover it.
+Configuration, all optional and read once at import (``reset()`` re-reads):
+
 - ``NBX_FEE_USDT_TAKER``, ``NBX_FEE_USDT_MAKER``, ``NBX_FEE_IRT_TAKER``,
-  ``NBX_FEE_IRT_MAKER`` — per-leg fractions that override a single cell after the
-  tier is applied (e.g. a negotiated VIP rate, or a zero-fee promotion).
-- ``NBX_FEE_TIER_VERIFIED`` — mark the tier as confirmed against the exchange
-  panel instead of assumed.
+  ``NBX_FEE_IRT_MAKER`` — per-leg fractions, e.g. ``0.0011`` for 0.11 %.
 
-Every value is validated: a non-finite, negative or implausibly large rate is
-refused with a warning and the previous value kept, because a silently wrong fee
-is exactly the class of bug this module exists to prevent.
-
-``FEE_PCT`` remains as the default single rate — the USDT taker rate — for the
-callers that genuinely cannot tell the market apart (the browser bundle, a
-backtest scenario with no symbol). Anything that knows its symbol should call
-:func:`per_leg` or :func:`round_trip_pct` instead.
+A value that cannot be understood (negative, non-finite, >= 5 %) is refused with a
+warning and the default kept, because a silently wrong fee is exactly the class of
+bug this module exists to prevent. :func:`describe` reports which of the four are
+still at their default, so a report can say whether the cost model is the
+published baseline or the operator's own numbers.
 """
 from __future__ import annotations
 
@@ -51,11 +49,10 @@ log = logging.getLogger(__name__)
 
 MARKETS: tuple[str, ...] = ("USDT", "IRT")
 ROLES: tuple[str, ...] = ("maker", "taker")
-TIER_NAMES: tuple[str, ...] = ("base", "vip1", "vip2", "vip3", "vip4", "vip5", "vip6")
 
-#: Per-leg fee fractions by tier → market → role. Transcribed from the official
-#: page; keep the ordering and rounding exactly as published.
-TIER_TABLE: dict[str, dict[str, dict[str, float]]] = {
+#: The published schedule, kept for reference and for copying a row into the
+#: environment when the account's tier moves. Nothing selects a row from it.
+PUBLISHED: dict[str, dict[str, dict[str, float]]] = {
     "base": {"USDT": {"maker": 0.0010, "taker": 0.0013}, "IRT": {"maker": 0.0025, "taker": 0.0025}},
     "vip1": {"USDT": {"maker": 0.00095, "taker": 0.0012}, "IRT": {"maker": 0.0017, "taker": 0.0020}},
     "vip2": {"USDT": {"maker": 0.00090, "taker": 0.0011}, "IRT": {"maker": 0.0015, "taker": 0.0019}},
@@ -65,35 +62,18 @@ TIER_TABLE: dict[str, dict[str, dict[str, float]]] = {
     "vip6": {"USDT": {"maker": 0.00060, "taker": 0.00090}, "IRT": {"maker": 0.00080, "taker": 0.00135}},
 }
 
-DEFAULT_TIER = "base"
+#: The four numbers actually charged, before any environment override.
+DEFAULTS: dict[str, dict[str, float]] = {
+    market: dict(roles) for market, roles in PUBLISHED["base"].items()
+}
+
 DEFAULT_MARKET = "USDT"
 
-#: Sanity ceiling: no realistic retail tier reaches 5 % per leg. Anything above
+#: Sanity ceiling: no realistic retail rate reaches 5 % per leg. Anything above
 #: it is treated as a typo (percent written as a fraction, say) and refused.
 MAX_PER_LEG = 0.05
 
 CURRENT_SOURCE = "nobitex-pricing-2026-12-27"
-
-
-def market_of(symbol: str | None, price_contract: str | None = None) -> str:
-    """Which quote market ``symbol`` settles in.
-
-    ``price_contract`` wins when it names a known market (the journal stores it
-    for rows whose symbol alone is ambiguous). Otherwise the suffix decides:
-    ``*IRT`` is the toman market, everything else is treated as USDT — which is
-    what the exchange's own symbol list does.
-    """
-    for candidate in (price_contract, symbol):
-        if not candidate:
-            continue
-        text = str(candidate).strip().upper()
-        if text in MARKETS:
-            return text
-        if text.endswith("IRT"):
-            return "IRT"
-        if text.endswith("USDT") or text.endswith("USD"):
-            return "USDT"
-    return DEFAULT_MARKET
 
 
 def _valid_rate(value: Any) -> float | None:
@@ -101,7 +81,7 @@ def _valid_rate(value: Any) -> float | None:
         rate = float(value)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(rate):  # NaN / ±inf
+    if not math.isfinite(rate):
         return None
     if rate < 0 or rate >= MAX_PER_LEG:
         return None
@@ -118,51 +98,53 @@ def _env_overrides() -> dict[str, float]:
                 continue
             rate = _valid_rate(raw)
             if rate is None:
-                log.warning("%s must be a fraction in [0, %.3f), got %r — keeping the schedule value",
+                log.warning("%s must be a fraction in [0, %.3f), got %r — keeping the default",
                             name, MAX_PER_LEG, raw)
                 continue
             out[f"{market}_{role.upper()}"] = rate
     return out
 
 
-#: Mutable state, replaced by :func:`configure`.
+def _all_keys() -> list[str]:
+    return [f"{market}_{role.upper()}" for market in MARKETS for role in ROLES]
+
+
+#: Mutable state, replaced by :func:`configure` / :func:`reset`.
 _RATES: dict[str, dict[str, float]] = {}
-_TIER: str = DEFAULT_TIER
 _OVERRIDES: dict[str, float] = {}
-_VERIFIED: bool = False
 
 
 def _rebuild() -> None:
-    global _RATES, _TIER, _OVERRIDES, _VERIFIED, FEE_PCT, FEE_SOURCE, FEE_ACCOUNT_TIER_VERIFIED
-    rates = {market: dict(TIER_TABLE[_TIER][market]) for market in MARKETS}
+    global _RATES, FEE_PCT, FEE_SOURCE, FEE_ACCOUNT_TIER_VERIFIED
+    rates = {market: dict(DEFAULTS[market]) for market in MARKETS}
     for key, rate in _OVERRIDES.items():
         market, role = key.split("_", 1)
         rates[market][role.lower()] = rate
     _RATES = rates
     #: Per-leg default for callers that cannot tell the market apart.
     FEE_PCT = rates[DEFAULT_MARKET]["taker"]
-    FEE_ACCOUNT_TIER_VERIFIED = _VERIFIED
-    suffix = "" if _VERIFIED else "-unverified"
-    overridden = "+" + ",".join(sorted(_OVERRIDES)) if _OVERRIDES else ""
-    FEE_SOURCE = f"{CURRENT_SOURCE}:tier={_TIER}{overridden}{suffix}"
+    # Kept for the callers that ask "is this an assumption?" — true only once the
+    # operator has set all four rates themselves.
+    FEE_ACCOUNT_TIER_VERIFIED = not defaulted()
+    FEE_SOURCE = CURRENT_SOURCE + (":custom" if _OVERRIDES else ":defaults")
 
 
-def configure(*, tier: str | None = None, overrides: dict[str, float] | None = None,
-              verified: bool | None = None) -> dict[str, Any]:
-    """Set the tier and/or per-cell overrides, validate, and return a snapshot.
+def defaulted() -> list[str]:
+    """Which of the four rates are still the published default.
 
-    Invalid input never raises into a caller that is merely importing this
-    module: an unknown tier keeps the previous one, an out-of-range rate is
-    dropped with a warning. :func:`describe` is what a UI should render.
+    ``[]`` means every rate was set by the operator; ``["IRT_MAKER"]`` means that
+    one cell is still the published baseline.
     """
-    global _TIER, _OVERRIDES, _VERIFIED
-    if tier is not None:
-        name = str(tier).strip().lower()
-        if name in TIER_TABLE:
-            _TIER = name
-        else:
-            log.warning("NBX_FEE_TIER must be one of %s, got %r — keeping %s",
-                        ", ".join(TIER_NAMES), tier, _TIER)
+    return sorted(key for key in _all_keys() if key not in _OVERRIDES)
+
+
+def configure(*, overrides: dict[str, float] | None = None) -> dict[str, Any]:
+    """Apply per-cell overrides, validate, and return a snapshot.
+
+    Invalid input never raises into a caller that is merely importing this module:
+    an unknown key or an out-of-range rate is dropped with a warning.
+    """
+    global _OVERRIDES
     if overrides:
         merged = dict(_OVERRIDES)
         for key, value in overrides.items():
@@ -177,25 +159,36 @@ def configure(*, tier: str | None = None, overrides: dict[str, float] | None = N
                 continue
             merged[f"{market}_{role}"] = rate
         _OVERRIDES = merged
-    if verified is not None:
-        _VERIFIED = bool(verified)
     _rebuild()
     return describe()
 
 
 def reset() -> dict[str, Any]:
-    """Drop every runtime override and re-read the environment.
-
-    ``configure`` merges rather than replaces, so a one-off what-if override
-    would otherwise live until the process restarts. Tests call this between
-    cases; an operator never needs it (the env is the configuration).
-    """
-    global _TIER, _OVERRIDES, _VERIFIED
-    _TIER = DEFAULT_TIER
+    """Drop every runtime override and re-read the environment."""
+    global _OVERRIDES
     _OVERRIDES = {}
-    _VERIFIED = False
-    return configure(tier=os.getenv("NBX_FEE_TIER"), overrides=_env_overrides(),
-                     verified=_env_verified())
+    return configure(overrides=_env_overrides())
+
+
+def market_of(symbol: str | None, price_contract: str | None = None) -> str:
+    """Which quote market ``symbol`` settles in.
+
+    ``price_contract`` wins when it names a known market (the journal stores it
+    for rows whose symbol alone is ambiguous). Otherwise the suffix decides:
+    ``*IRT`` is the toman market and everything else is treated as the USDT book,
+    which is what the exchange's own symbol list does.
+    """
+    for candidate in (price_contract, symbol):
+        if not candidate:
+            continue
+        text = str(candidate).strip().upper()
+        if text in MARKETS:
+            return text
+        if text.endswith("IRT"):
+            return "IRT"
+        if text.endswith("USDT") or text.endswith("USD"):
+            return "USDT"
+    return DEFAULT_MARKET
 
 
 def per_leg(market: str | None = None, role: str = "taker", *,
@@ -233,29 +226,22 @@ def rates() -> dict[str, dict[str, float]]:
 def describe() -> dict[str, Any]:
     """Everything an operator or a UI needs to say *which* fee is in force."""
     return {
-        "tier": _TIER,
-        "tiers": list(TIER_NAMES),
         "rates": rates(),
+        "defaulted": defaulted(),
         "overrides": dict(_OVERRIDES),
         "source": FEE_SOURCE,
         "pricing_url": "https://nobitex.ir/pricing/",
-        "tier_verified": FEE_ACCOUNT_TIER_VERIFIED,
         "default_market": DEFAULT_MARKET,
-        "env": ["NBX_FEE_TIER", "NBX_FEE_USDT_TAKER", "NBX_FEE_USDT_MAKER",
-                "NBX_FEE_IRT_TAKER", "NBX_FEE_IRT_MAKER", "NBX_FEE_TIER_VERIFIED"],
+        "env": ["NBX_FEE_USDT_TAKER", "NBX_FEE_USDT_MAKER",
+                "NBX_FEE_IRT_TAKER", "NBX_FEE_IRT_MAKER"],
         "round_trip_pct": {market: round_trip_pct(market) for market in MARKETS},
     }
 
 
-def tier_table() -> dict[str, dict[str, dict[str, float]]]:
-    """The published schedule, for docs, tests and the settings panel."""
+def published_schedule() -> dict[str, dict[str, dict[str, float]]]:
+    """The exchange's published rows, for docs and for copying one into env."""
     return {tier: {market: dict(roles) for market, roles in row.items()}
-            for tier, row in TIER_TABLE.items()}
-
-
-def _env_verified() -> bool:
-    raw = (os.getenv("NBX_FEE_TIER_VERIFIED") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+            for tier, row in PUBLISHED.items()}
 
 
 #: The paper account's starting equity in USD when `NBX_EQUITY_USD` is unset.
@@ -263,10 +249,10 @@ def _env_verified() -> bool:
 #: capital with that variable.
 DEFAULT_EQUITY_USD: float = 100_000.0
 
-# Populate the module state at import. Assigned here so the names exist even if
-# a future edit reorders the definitions above.
+# Populate the module state at import. Declared before `_rebuild` runs so the
+# names exist even if a future edit reorders the definitions above.
 FEE_PCT: float = 0.0
 FEE_SOURCE: str = CURRENT_SOURCE
 FEE_ACCOUNT_TIER_VERIFIED: bool = False
 _rebuild()
-configure(tier=os.getenv("NBX_FEE_TIER"), overrides=_env_overrides(), verified=_env_verified())
+configure(overrides=_env_overrides())

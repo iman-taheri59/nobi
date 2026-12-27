@@ -94,31 +94,28 @@ def weights() -> dict[str, Any]:
 
 
 def fee_schedule() -> dict[str, Any]:
-    """Which fee is being charged, per market and per role.
+    """The four per-leg rates actually charged, and where they came from.
 
-    Read-only on purpose, like the rest of this module: the tier follows the
-    account's 30-day volume, so the operator changes `NBX_FEE_TIER` (or one cell
-    via `NBX_FEE_USDT_TAKER` and friends) and redeploys. Anything written at
-    runtime would make `config_hash` — and therefore every comparison between a
-    backtest and live — meaningless.
+    Read-only on purpose, like the rest of this module. Nobitex's tier follows the
+    account's 30-day volume, so the operator sets the rate itself
+    (`NBX_FEE_USDT_TAKER` and friends) and redeploys. Anything written at runtime
+    would make `config_hash` — and therefore every comparison between a backtest
+    and live — meaningless.
     """
     described = fees.describe()
     return {
         "values": {
-            "tier": described["tier"],
             "rates": described["rates"],
             "round_trip_pct": described["round_trip_pct"],
             "default_market": described["default_market"],
-            "tier_verified": described["tier_verified"],
             "per_leg_default": fees.FEE_PCT,
         },
-        "tiers": described["tiers"],
-        "table": fees.tier_table(),
+        "defaulted": described["defaulted"],
         "source": described["source"],
         "pricing_url": described["pricing_url"],
         "env": described["env"],
-        "note": ("the rate follows the symbol's quote market; a tier change is an "
-                 "env change, never a runtime write"),
+        "note": ("the rate follows the symbol's quote market; anything listed in "
+                 "`defaulted` is still the published base-tier figure"),
     }
 
 
