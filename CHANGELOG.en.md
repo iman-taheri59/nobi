@@ -2,6 +2,39 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 3.3.1
+
+- **The scan-age ceiling is derived, not fixed (root cause of 63 % of refusals):**
+  `QUEUE_SCAN_MAX_AGE_S` was 300 s against a 900 s scan cadence, so a healthy scan
+  was "stale" for two thirds of every cycle. The ceiling is now
+  `max(SIGNALS_TTL_S, explicit ceiling, cadence + grace + slack)` → 1040 s for
+  15m@300 s, 3740 s for 1h, and 300 s when the scan loop is off. The ceiling in
+  force is recorded in each refusal detail.
+- **Stale-input refresh is decided per candidate:** one expired bar no longer
+  cancels the whole pass; merely-stale candidates are refreshed too.
+- **An armed kill switch no longer floods the audit log:** one global condition
+  stopped writing one row per symbol per minute (2 173 identical rows in 24 h);
+  it writes one row per 10 minutes.
+- **`scripts/nobi_digest.py` — read-only execution digest:** attempt-weighted
+  placed/refused counts with the right denominator from `journal.db` and
+  `paper_state.json`, five sections, stable codes in both languages,
+  order-independent alerts, `--json` / `--telegram` / `--send` /
+  `--quiet-when-calm`. A missing file is reported, never treated as zero.
+- **Risk page — why the halt is armed, and until when:** the page said "Armed"
+  and nothing else; `triggerReasons`, the consecutive-stop expiry (absolute UTC
+  plus hours left), the daily/weekly halt and the risk tier with its multiplier
+  and effective risk are now rendered. An expired latch reads "expired"; a
+  missing field reads "unknown", never "off".
+- **Auto-approval refusal distribution:** `/api/auto/approve` counts every
+  refusal code (`refused_by_reason`, the 24 heaviest) with `counters_since`,
+  because those counters are process-local and reset on restart; the Desk row
+  shows the heaviest code next to the last one.
+- **Performance page:** the age of the stored Stage (hours/days) next to the
+  recorded time, and a funnel note saying the stage counts are not co-scoped
+  with the symbol/timeframe/horizon filters.
+- **Unchanged:** risk policy, thresholds, the order path and Live (real ordering
+  is disabled). No deployment status is claimed in this entry.
+
 ## 3.3.0
 
 - **Deployment status documentation:** after the successful `v3.2.1` deploy, the
