@@ -18,6 +18,11 @@ import paper_trading
 from paper_trading import PaperBroker
 from risk_engine import RiskConfig, RiskEngine
 
+#: Per-leg fee for the fixture symbol's quote market (USDT book, base tier).
+#: Written once here so a schedule change moves these expectations with it
+#: instead of leaving four magic numbers behind.
+FEE = paper_trading._fee_pct("TESTUSDT")
+
 
 class DepthFeed:
     def __init__(self, bids=None, asks=None):
@@ -58,9 +63,9 @@ def test_thin_exit_keeps_residual_open_and_releases_only_sold_cost_basis(broker)
     assert pos.size_usd == pytest.approx(6000.0)
     assert pos.closed_at is None
     assert pos.close_reason is None
-    # Sold 40 at 95: proceeds 3800, exit fee 7.6, cost basis 4000.
-    assert pos.realized_pnl == pytest.approx(-207.6)
-    assert b.cash == pytest.approx(89_980.0 + 3_792.4)
+    # Sold 40 at 95: proceeds 3800, exit fee 3800*FEE, cost basis 4000.
+    assert pos.realized_pnl == pytest.approx(-4000.0 + 3800.0 * (1 - FEE))
+    assert b.cash == pytest.approx(100_000.0 - 10_000.0 * (1 + FEE) + 3800.0 * (1 - FEE))
     assert b.risk.open_heat == pytest.approx(0.24)  # 0.4% entry risk * 60% remaining
 
     event = b.orders[-1]
@@ -86,8 +91,8 @@ def test_residual_can_close_later_and_realized_pnl_accumulates(broker):
     assert pos.size_usd == 0.0
     assert pos.closed_at is not None
     assert pos.close_reason == "sl-hit"
-    # Second leg: 60 at 96, fee 11.52, cost basis 6000.
-    assert pos.realized_pnl == pytest.approx(first_pnl - 251.52)
+    # Second leg: 60 at 96, fee 5760*FEE, cost basis 6000.
+    assert pos.realized_pnl == pytest.approx(first_pnl - 6000.0 + 5760.0 * (1 - FEE))
     assert b.risk.open_heat == 0.0
     assert [e.kind for e in b.orders[-2:]] == ["partial", "close"]
 
@@ -130,8 +135,8 @@ def test_sell_side_partial_exit_uses_proportional_cost_basis(broker):
 
     assert pos.state == "PARTIAL"
     assert pos.filled_qty == pytest.approx(70.0)
-    # Bought back 30 at 105 against 100 entry: -150 price PnL, 6.3 fee.
-    assert pos.realized_pnl == pytest.approx(-156.3)
+    # Bought back 30 at 105 against a 100 entry: -150 price PnL, minus 3150*FEE.
+    assert pos.realized_pnl == pytest.approx(-150.0 - 3150.0 * FEE)
     assert b.orders[-1].kind == "partial"
 
 
@@ -148,7 +153,7 @@ def test_order_projection_reports_partial_exit_as_partial_not_closed(broker):
     assert row["retained_exit_qty"] == pytest.approx(40.0)
     assert row["remaining_open"] == pytest.approx(60.0)
     assert row["closed_at"] is None
-    assert row["pnl_usd"] == pytest.approx(-207.6, abs=1e-4)
+    assert row["pnl_usd"] == pytest.approx(-4000.0 + 3800.0 * (1 - FEE), abs=1e-4)
 
 
 def test_metrics_count_partial_exit_events(broker):

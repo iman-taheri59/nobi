@@ -44,6 +44,7 @@ from typing import Any
 
 import pandas as pd
 
+import fees
 from fees import FEE_PCT
 from risk_engine import DEFAULT_RISK_K, DEFAULT_RR_LEVELS, parse_risk_k, parse_rr_levels
 from units import IRT_PRICE_CONTRACT, price_contract
@@ -80,6 +81,12 @@ except ValueError:
 #: notional. Both legs pay on their full notional (a half-size TP1 leg and a
 #: half-size exit still add up to one entry and one exit), so the total is
 #: simply 2 × FEE_PCT regardless of how the exit is split.
+#:
+#: This is the **default** (USDT taker) rate. Every resolved row is charged the
+#: rate of its own quote market through `fees.round_trip_pct(market)` and stores
+#: that value in `fee_pct`, because Nobitex charges 0.25 %/leg on the toman book
+#: and 0.13 %/leg on the USDT book at the base tier. A single constant for both
+#: markets was wrong in both directions.
 FEE_ROUND_TRIP_PCT = round(2 * FEE_PCT * 100, 4)
 
 #: ADR-0051: alternative stop multipliers evaluated in the shadow table only.
@@ -616,7 +623,8 @@ def candles_identity(df: pd.DataFrame) -> dict[str, Any]:
 
 
 def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
-                  bars: int, *, risk_k: float | None = None) -> dict[str, Any] | None:
+                  bars: int, *, risk_k: float | None = None,
+                  fee_pct: float | None = None) -> dict[str, Any] | None:
     """Walk forward from bar ``i`` for ``bars`` bars and score the trade.
 
     Mirrors the Paper trade geometry: half off at TP1, stop to breakeven,
@@ -627,6 +635,10 @@ def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
     stop_dist = (RISK_K if risk_k is None else float(risk_k)) * atr
     if stop_dist <= 0 or entry <= 0:
         return None
+    # Round-trip fee in percent. `None` keeps the documented USDT default so
+    # older callers and tests stay byte-identical; a resolver passes the rate of
+    # the row's own market.
+    fee = FEE_ROUND_TRIP_PCT if fee_pct is None else float(fee_pct)
     stop = entry - stop_dist
     tp1 = entry + stop_dist * TP1_R
     tp2 = entry + stop_dist * TP2_R
@@ -730,9 +742,9 @@ def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
         "return_pct": round(realised_return_pct, 3),
         # ADR-0052: the same trade after the round-trip fee. One R is the stop
         # distance, so the fee in R units is fee% / stop%.
-        "return_net_pct": round(realised_return_pct - FEE_ROUND_TRIP_PCT, 3),
-        "r_net": round(realised - FEE_ROUND_TRIP_PCT / (stop_dist / entry * 100), 4),
-        "fee_pct": FEE_ROUND_TRIP_PCT,
+        "return_net_pct": round(realised_return_pct - fee, 3),
+        "r_net": round(realised - fee / (stop_dist / entry * 100), 4),
+        "fee_pct": fee,
         "bars_used": bars_used,
         "ambiguous": ambiguous,
         "exit_reason": exit_reason,
@@ -752,6 +764,9 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
     if df is None or df.empty:
         return 0
     step = TF_SECONDS.get(tf, 900)
+    # The fee is a property of the quote market, so it is resolved once per
+    # symbol rather than per row.
+    symbol_fee_pct = fees.round_trip_pct(symbol=fees.market_of(symbol))
     dataset = candles_identity(df)
     ts_index = {
         int(t) + step: i
@@ -784,7 +799,8 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
                 (row["id"], key),
             ).fetchone():
                 continue
-            out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars)
+            out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars,
+                                fee_pct=symbol_fee_pct)
             if out is None:
                 continue
             conn.execute(
@@ -806,13 +822,14 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
             filled += 1
     # ADR-0051: shadow fills are counted separately so `filled` keeps meaning
     # "production outcomes" for every caller, log line and test.
-    _resolve_shadow(conn, symbol, tf, df, ts_index, dataset["hash"])
+    _resolve_shadow(conn, symbol, tf, df, ts_index, dataset["hash"], symbol_fee_pct)
     conn.commit()
     return filled
 
 
 def _resolve_shadow(conn: sqlite3.Connection, symbol: str, tf: str, df: pd.DataFrame,
-                    ts_index: dict[int, int], dataset_hash: str) -> int:
+                    ts_index: dict[int, int], dataset_hash: str,
+                    fee_pct: float | None = None) -> int:
     """ADR-0051: fill `signal_shadow_outcomes` for (a) live LONGs at each
     alternative stop multiplier and (b) rows only a shadow arm called LONG at
     the live multiplier and the alternatives. Production tables are untouched."""
@@ -844,7 +861,8 @@ def _resolve_shadow(conn: sqlite3.Connection, symbol: str, tf: str, df: pd.DataF
                     (row["id"], key, k),
                 ).fetchone():
                     continue
-                out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars, risk_k=k)
+                out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars,
+                                    risk_k=k, fee_pct=fee_pct)
                 if out is None:
                     continue
                 conn.execute(

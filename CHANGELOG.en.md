@@ -2,6 +2,36 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **Fees are per-market and configurable:** Nobitex does not charge a flat rate.
+  The per-leg fee depends on the quote market (toman/USDT), on maker vs taker,
+  and on the 30-day volume tier. The official schedule is transcribed in
+  `server/fees.py` (source: `https://nobitex.ir/pricing/`, 2026-12-27): USDT
+  base 0.10 % maker / 0.13 % taker, IRT 0.25 % either way, plus six VIP tiers.
+  The previous `FEE_PCT = 0.002` was wrong in **both** directions (35 % too high
+  for the USDT book, 25 % too low for the toman book).
+- **Configuration:** `NBX_FEE_TIER` (base…vip6) selects a whole row;
+  `NBX_FEE_USDT_TAKER` / `NBX_FEE_USDT_MAKER` / `NBX_FEE_IRT_TAKER` /
+  `NBX_FEE_IRT_MAKER` override a single cell (a negotiated rate, a promotion, or
+  a what-if run); `NBX_FEE_TIER_VERIFIED=1` marks the tier as confirmed. Any
+  invalid value (negative, non-finite, ≥ 5 %) is refused with a warning and the
+  previous value kept.
+- **Charged, not just declared:** the journal takes each row's fee from that
+  symbol's quote market and stores it in the row's own `fee_pct`
+  (`simulate_long(fee_pct=…)`); the paper broker charges the order symbol's
+  market; the browser bundle models the USDT rate for its backend-free preview.
+- **Visibility:** `/api/settings` now returns a `fees` block with the live
+  rates, the full seven-tier table, a `source` (tier plus transcription date)
+  and `tier_verified`. There is deliberately no runtime write: the tier follows
+  30-day volume, so changing it is an env change — which keeps `config_hash` and
+  every backtest/live comparison meaningful.
+- **Tests:** `server/tests/test_fee_schedule.py` (22 tests) pins the published
+  schedule, override precedence, validation, symbol→market detection, and the
+  actual charge in journal and broker; four earlier tests that hardcoded 0.4 %
+  now derive the number from the same table so the next schedule change does not
+  break them.
+
 ## 3.3.1
 
 - **The scan-age ceiling is derived, not fixed (root cause of 63 % of refusals):**

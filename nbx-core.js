@@ -905,7 +905,12 @@
    * --------------------------------------------------------- */
   const PAPER_START_EQUITY = 100000;
   /** Per-leg fee, same 0.2 % the Python broker charges (FEE_PCT). */
-  const PAPER_FEE_PCT = 0.002;
+  // Per-leg fee for the USDT book at the base tier (Nobitex's published
+  // schedule, 2026-12-27: 0.10 % maker / 0.13 % taker). The server charges
+  // the toman book 0.25 %/leg; this browser preview models USDT only and
+  // `server/tests/test_single_source_constants.py` keeps it equal to
+  // `fees.FEE_PCT` (the USDT taker default).
+  const PAPER_FEE_PCT = 0.0013;
 
   /*: The ladder used when a payload names no stop/targets — i.e. the page is
    * running without a backend, because with one the server always sends all

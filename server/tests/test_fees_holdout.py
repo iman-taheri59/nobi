@@ -4,6 +4,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+import fees
 import journal
 
 
@@ -16,13 +17,15 @@ def test_simulate_long_reports_net_of_fee_without_touching_gross():
     df = _df()
     out = journal.simulate_long(df, 10, 100.0, 0.5, 4)
     assert out is not None
-    assert out["fee_pct"] == pytest.approx(0.4)
-    assert out["return_net_pct"] == pytest.approx(out["return_pct"] - 0.4, abs=1e-6)
-    # stop = 2 * 0.5 = 1.0 -> 1 % of entry; 0.4 % fee = 0.4 R
-    assert out["r_net"] == pytest.approx(out["r_multiple"] - 0.4, abs=1e-6)
+    # The default row fee is the USDT taker round trip (0.26 % at the base tier).
+    usdt = fees.round_trip_pct("USDT")
+    assert out["fee_pct"] == pytest.approx(usdt)
+    assert out["return_net_pct"] == pytest.approx(out["return_pct"] - usdt, abs=1e-6)
+    # stop = 2 * 0.5 = 1.0 -> 1 % of entry, so fee% / 1 % is the fee in R.
+    assert out["r_net"] == pytest.approx(out["r_multiple"] - usdt, abs=1e-6)
     out3 = journal.simulate_long(df, 10, 100.0, 0.5, 4, risk_k=3.0)
     assert out3 is not None
-    assert out3["r_net"] == pytest.approx(out3["r_multiple"] - 0.4 / 1.5, abs=1e-3)
+    assert out3["r_net"] == pytest.approx(out3["r_multiple"] - usdt / 1.5, abs=1e-3)
 
 
 def test_net_columns_are_written_and_history_is_not_rewritten(tmp_path):
@@ -40,7 +43,8 @@ def test_net_columns_are_written_and_history_is_not_rewritten(tmp_path):
     rows = {k: (rn, fee) for k, rn, fee in conn.execute(
         "SELECT horizon_key, r_net, fee_pct FROM signal_outcomes WHERE signal_id=1")}
     assert rows["H2"] == (None, None)
-    assert rows["H1"][1] == pytest.approx(0.4) and rows["H1"][0] is not None
+    assert rows["H1"][1] == pytest.approx(fees.round_trip_pct("USDT"))
+    assert rows["H1"][0] is not None
     cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_shadow_outcomes)")}
     assert {"return_net_pct", "r_net", "fee_pct"} <= cols
 
