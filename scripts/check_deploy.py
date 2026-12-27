@@ -24,6 +24,7 @@ Checks
   proxy         NBX_TRUSTED_PROXIES describes the reverse proxy in front
   storage       the journal/paper state live on a persistent mount, not in $HOME
   disk          free space where the data actually is
+  backup        the daily state backup ran, verified, and recent  (WP-1.5)
   exchange      apiv2.nobitex.ir answers (the app is useless without it)
   bind          the app listens on loopback only, not 0.0.0.0
   readonly      POST without a token is refused  ← the one that matters
@@ -607,8 +608,56 @@ def check_tls(public: str) -> dict:
         return _row(FAIL, "tls", f"{host}: {type(e).__name__}: {str(e)[:100]}", "")
 
 
+#: The app's own module for this status file — one schema, two readers.
+_SERVER_DIR = Path(__file__).resolve().parents[1] / "server"
+
+
+def check_backup() -> dict:
+    """WP-1.5: has the daily state backup run, verified, and recently?
+
+    `scripts/state_backup.py` records every run in `backup-state.json`; ask that
+    file rather than systemd. Two reasons: it works for a job started by hand, and
+    it distinguishes "the timer ran and failed" from "the timer never ran" — which
+    `systemctl is-failed` cannot, because a timer that was never enabled has no
+    state to be failed in.
+
+    `stale`/`missing` are failures here on purpose: this script is the preflight for
+    a deployment, and an unprotected journal is the one finding that is cheap to fix
+    and expensive to discover late.
+    """
+    try:
+        if str(_SERVER_DIR) not in sys.path:
+            sys.path.insert(0, str(_SERVER_DIR))
+        import backup_state
+    except Exception as exc:                  # pragma: no cover - defensive
+        return _row("error", "backup", f"reader unavailable ({type(exc).__name__})",
+                    "server/backup_state.py is missing from this checkout")
+    block = backup_state.read()
+    state = str(block.get("state"))
+    hint = ("install it: deploy/nobi-state-backup.{service,timer}, then "
+            "systemctl enable --now nobi-state-backup.timer")
+    if state == "ok":
+        age_h = round((block.get("age_s") or 0) / 3600, 1)
+        size = block.get("bytes")
+        size_mb = f"{(size or 0) / (1024 * 1024):.0f} MB" if isinstance(size, int) else "size unknown"
+        return _row("ok", "backup",
+                    f"last run {age_h} h ago · {block.get('archive')} · {size_mb} · "
+                    f"verified={block.get('verified')}", "")
+    if state == "missing":
+        return _row("fail", "backup", "no run recorded — the journal is unprotected", hint)
+    if state == "stale":
+        return _row("fail", "backup", str(block.get("detail") or "last success is old"),
+                    "check: systemctl list-timers --all | grep nobi-state-backup")
+    if state == "failed":
+        return _row("fail", "backup", f"last run failed: {block.get('error')}",
+                    "journalctl -u nobi-state-backup -n 40")
+    return _row("error", "backup", f"status file unreadable ({block.get('detail')})",
+                f"inspect {block.get('path')}")
+
+
 CHECKS = (check_config, check_python, check_packages, check_token, check_proxy,
-          check_storage, check_disk, check_accounts, check_exchange, check_bind)
+          check_storage, check_disk, check_backup, check_accounts, check_exchange,
+          check_bind)
 
 
 def run(public: str) -> list[dict]:

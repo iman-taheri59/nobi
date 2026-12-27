@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import fees
 from fees import FEE_PCT  # re-exported: callers import it from here
 from money import NoRate, Rate
 from nobitex_client import NobitexClient
@@ -51,6 +52,19 @@ def _backup_path(state_file: Path) -> Path:
 RATE_TTL_S = max(5.0, float(os.getenv("NBX_RATE_TTL_S", "300")))
 # Conservative fill model: marketable limit → fill at next level + half spread
 SLIP_BPS = 6
+
+
+def _fee_pct(symbol: str) -> float:
+    """Per-leg fee for ``symbol``'s quote market, as a fraction of notional.
+
+    Nobitex charges the toman book and the USDT book differently (0.25 % vs
+    0.13 % per leg at the base tier), so the fee has to follow the symbol. A
+    module-level patch of :data:`FEE_PCT` still wins, which is what the what-if
+    tests and the zero-fee scenarios rely on.
+    """
+    if FEE_PCT != fees.FEE_PCT:      # explicit override of the module constant
+        return FEE_PCT
+    return fees.per_leg(symbol=symbol)
 
 #: Event kinds that move realized PnL. `refresh_risk_triggers` sums exactly
 #: these over the day/week kill-switch windows, so `save()` must retain them
@@ -1147,7 +1161,7 @@ class PaperBroker:
             self.save()
             return None
         notional = fill_price * filled_qty
-        fee = notional * FEE_PCT
+        fee = notional * _fee_pct(symbol)
 
         # Everything below is in the *account* currency (USD). IRT pairs are
         # converted with the live USDTIRT rate so a 21,000 IRT order no longer
@@ -1330,7 +1344,7 @@ class PaperBroker:
         fraction = sold_qty / open_qty
         notional_out = spx * sold_qty
         rate = self._pos_rate(pos)
-        fee_out = notional_out * FEE_PCT
+        fee_out = notional_out * _fee_pct(pos.symbol)
         fee_out_usd = fee_out / rate
         cost_basis_quote = pos.size_quote * fraction
         cost_basis_usd = pos.size_usd * fraction
@@ -1422,7 +1436,7 @@ class PaperBroker:
                     frac = min(1.0, sold_qty / pos.filled_qty) if pos.filled_qty > 0 else 0.0
                     notional_tp1 = sold_qty * spx
                     rate = self._pos_rate(pos)
-                    fee_tp1 = notional_tp1 * FEE_PCT
+                    fee_tp1 = notional_tp1 * _fee_pct(pos.symbol)
                     cost_basis_tp1 = pos.size_usd * frac
                     if pos.side == "buy":
                         pnl_tp1 = (notional_tp1 - pos.size_quote * frac) / rate - fee_tp1 / rate

@@ -278,7 +278,7 @@ def test_post_tp1_stop_in_the_same_candle_is_conservative_and_ambiguous():
     assert tr.ambiguous is True
     # The post-TP1 stop is breakeven + entry fee (entry * 1.002), the same
     # number the live paper broker ratchets to — not plain breakeven.
-    assert tr.exit == pytest.approx(100.2)
+    assert tr.exit == pytest.approx(100 * (1 + FEE_PCT))
     assert res.ambiguous_exits == 1
 
 

@@ -289,8 +289,11 @@ check('post-TP1 stop ambiguity is conservative in the browser engine', () => {
   });
   const t = w.sample_trades[0];
   assert(t.reason === 'sl-tp1-ambiguous', `reason=${t.reason}`);
-  // Match the server/live paper ratchet: breakeven plus the entry fee.
-  assert(Math.abs(t.exit - 100.2) < 1e-9 && t.ambiguous === true, JSON.stringify(t));
+  // Match the server/live paper ratchet: breakeven plus the entry fee. The fee
+  // is the USDT book's base taker rate (0.13 %/leg), the same constant the
+  // browser broker charges and the server's `fees.FEE_PCT` mirrors.
+  const FEE = 0.0013;
+  assert(Math.abs(t.exit - 100 * (1 + FEE)) < 1e-9 && t.ambiguous === true, JSON.stringify(t));
   assert(w.ambiguous_exits === 1, `ambiguous=${w.ambiguous_exits}`);
   return `${t.reason}, exit=${t.exit}`;
 });

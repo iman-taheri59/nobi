@@ -44,6 +44,7 @@ from typing import Any
 
 import pandas as pd
 
+import fees
 from fees import FEE_PCT
 from risk_engine import DEFAULT_RISK_K, DEFAULT_RR_LEVELS, parse_risk_k, parse_rr_levels
 from units import IRT_PRICE_CONTRACT, price_contract
@@ -80,6 +81,18 @@ except ValueError:
 #: notional. Both legs pay on their full notional (a half-size TP1 leg and a
 #: half-size exit still add up to one entry and one exit), so the total is
 #: simply 2 × FEE_PCT regardless of how the exit is split.
+#:
+#: This is the **default** — the published base tier on the USDT book: 0.13 % per
+#: leg, 0.26 % round trip (Nobitex `base`, < 100 M toman of 30-day volume). Every
+#: resolved row is charged the rate of its own quote market through
+#: `fees.round_trip_pct(market)` and stores that value in `fee_pct`, because the
+#: toman book pays 0.25 %/leg at the same tier. A single constant for both markets
+#: was wrong in both directions.
+#:
+#: Kept as an import-time snapshot for reporting; the *charge* reads the live
+#: value from `fees` at call time, so an operator who sets the four rates in the
+#: environment (or a what-if that calls `fees.configure`) is never billed the
+#: default by accident.
 FEE_ROUND_TRIP_PCT = round(2 * FEE_PCT * 100, 4)
 
 #: ADR-0051: alternative stop multipliers evaluated in the shadow table only.
@@ -616,7 +629,8 @@ def candles_identity(df: pd.DataFrame) -> dict[str, Any]:
 
 
 def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
-                  bars: int, *, risk_k: float | None = None) -> dict[str, Any] | None:
+                  bars: int, *, risk_k: float | None = None,
+                  fee_pct: float | None = None) -> dict[str, Any] | None:
     """Walk forward from bar ``i`` for ``bars`` bars and score the trade.
 
     Mirrors the Paper trade geometry: half off at TP1, stop to breakeven,
@@ -627,6 +641,10 @@ def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
     stop_dist = (RISK_K if risk_k is None else float(risk_k)) * atr
     if stop_dist <= 0 or entry <= 0:
         return None
+    # Round-trip fee in percent. `None` keeps the documented USDT default so
+    # older callers and tests stay byte-identical; a resolver passes the rate of
+    # the row's own market.
+    fee = fees.round_trip_pct() if fee_pct is None else float(fee_pct)
     stop = entry - stop_dist
     tp1 = entry + stop_dist * TP1_R
     tp2 = entry + stop_dist * TP2_R
@@ -730,9 +748,9 @@ def simulate_long(df: pd.DataFrame, i: int, entry: float, atr: float,
         "return_pct": round(realised_return_pct, 3),
         # ADR-0052: the same trade after the round-trip fee. One R is the stop
         # distance, so the fee in R units is fee% / stop%.
-        "return_net_pct": round(realised_return_pct - FEE_ROUND_TRIP_PCT, 3),
-        "r_net": round(realised - FEE_ROUND_TRIP_PCT / (stop_dist / entry * 100), 4),
-        "fee_pct": FEE_ROUND_TRIP_PCT,
+        "return_net_pct": round(realised_return_pct - fee, 3),
+        "r_net": round(realised - fee / (stop_dist / entry * 100), 4),
+        "fee_pct": fee,
         "bars_used": bars_used,
         "ambiguous": ambiguous,
         "exit_reason": exit_reason,
@@ -752,6 +770,9 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
     if df is None or df.empty:
         return 0
     step = TF_SECONDS.get(tf, 900)
+    # The fee is a property of the quote market, so it is resolved once per
+    # symbol rather than per row.
+    symbol_fee_pct = fees.round_trip_pct(symbol=fees.market_of(symbol))
     dataset = candles_identity(df)
     ts_index = {
         int(t) + step: i
@@ -784,7 +805,8 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
                 (row["id"], key),
             ).fetchone():
                 continue
-            out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars)
+            out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars,
+                                fee_pct=symbol_fee_pct)
             if out is None:
                 continue
             conn.execute(
@@ -806,13 +828,14 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
             filled += 1
     # ADR-0051: shadow fills are counted separately so `filled` keeps meaning
     # "production outcomes" for every caller, log line and test.
-    _resolve_shadow(conn, symbol, tf, df, ts_index, dataset["hash"])
+    _resolve_shadow(conn, symbol, tf, df, ts_index, dataset["hash"], symbol_fee_pct)
     conn.commit()
     return filled
 
 
 def _resolve_shadow(conn: sqlite3.Connection, symbol: str, tf: str, df: pd.DataFrame,
-                    ts_index: dict[int, int], dataset_hash: str) -> int:
+                    ts_index: dict[int, int], dataset_hash: str,
+                    fee_pct: float | None = None) -> int:
     """ADR-0051: fill `signal_shadow_outcomes` for (a) live LONGs at each
     alternative stop multiplier and (b) rows only a shadow arm called LONG at
     the live multiplier and the alternatives. Production tables are untouched."""
@@ -844,7 +867,8 @@ def _resolve_shadow(conn: sqlite3.Connection, symbol: str, tf: str, df: pd.DataF
                     (row["id"], key, k),
                 ).fetchone():
                     continue
-                out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars, risk_k=k)
+                out = simulate_long(df, i, float(row["entry"]), float(row["atr"]), bars,
+                                    risk_k=k, fee_pct=fee_pct)
                 if out is None:
                     continue
                 conn.execute(
@@ -1302,6 +1326,59 @@ def _filters(tf, origin, source, since) -> tuple[str, list]:
     return " AND ".join(where), params
 
 
+def market_breakdown(rows: Any) -> dict[str, Any]:
+    """Split the resolved H2 sample by the market its fee was charged in.
+
+    Decision 5 keeps both quote markets in scope, but a toman row pays 0.50 %
+    round trip against 0.26 % on the USDT book, so a single blended expectancy
+    hides a 0.22 R difference — exactly the size of the effects we are trying to
+    measure. Every row is charged its own market's rate (`fee_pct`), so the split
+    here is the one an operator can act on: "the toman half is what is losing".
+
+    ``fee_pct_seen`` reports the fee values actually stored, which is also the honest
+    answer to R‑29: rows written before the per-market schedule carry the old flat
+    0.4 %, and mixing them into one net number is not a comparison.
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        cols = r.keys()          # a row written before a column existed has no key
+        market = fees.market_of(r["symbol"],
+                               r["price_contract"] if "price_contract" in cols else None)
+        bucket = buckets.setdefault(str(market), {"r": [], "net": [], "fees": {}})
+        bucket["r"].append(float(r["r_multiple"] or 0.0))
+        net = r["r_net"] if "r_net" in cols else None
+        if net is not None:
+            bucket["net"].append(float(net))
+        fee = r["fee_pct"] if "fee_pct" in cols else None
+        if fee is not None:
+            key = round(float(fee), 4)
+            bucket["fees"][key] = bucket["fees"].get(key, 0) + 1
+
+    out: dict[str, Any] = {}
+    for market in fees.MARKETS:
+        found = buckets.get(market)
+        if not found or not found["r"]:
+            continue
+        rs, nets = found["r"], found["net"]
+        fees_seen = found["fees"]
+        wins = [x for x in rs if x > 0]
+        losses = [x for x in rs if x < 0]
+        gross_l = abs(sum(losses))
+        pf = (sum(wins) / gross_l) if gross_l > 0 else (None if not wins else float("inf"))
+        out[market] = {
+            "n": len(rs),
+            "hit": round(len(wins) / len(rs), 4),
+            "exp_gross": round(sum(rs) / len(rs), 3),
+            "exp_net": round(sum(nets) / len(nets), 3) if nets else None,
+            "n_net": len(nets),
+            "coverage": round(len(nets) / len(rs), 4),
+            "vpf_gross": (round(pf, 2) if pf is not None and math.isfinite(pf) else None),
+            "fee_pct_in_force": fees.round_trip_pct(market),
+            "fee_pct_seen": {str(k): v for k, v in sorted(fees_seen.items())},
+        }
+    return out
+
+
 def summary(conn: sqlite3.Connection, *, tf: str | None = None,
             since: int | None = None, source: str | None = None,
             origin: str | None = None, limit: int = 60) -> dict[str, Any]:
@@ -1325,7 +1402,7 @@ def summary(conn: sqlite3.Connection, *, tf: str | None = None,
 
     resolved = conn.execute(
         f"""SELECT s.id, s.symbol, s.composite, s.features, s.source, s.ts,
-                   o.r_multiple, o.return_pct
+                   s.price_contract, o.r_multiple, o.return_pct, o.r_net, o.fee_pct
             FROM signal_evidence s JOIN signal_outcomes o ON o.signal_id = s.id
             WHERE o.horizon_key='H2' AND s.direction='LONG' AND s.voided_at IS NULL
               AND {where}
@@ -1505,6 +1582,8 @@ def summary(conn: sqlite3.Connection, *, tf: str | None = None,
             "pending": max(0, sig - len(resolved)),
             "void": voided_n,
         },
+        "by_market": market_breakdown(resolved),
+        "fee_in_force": {market: fees.round_trip_pct(market) for market in fees.MARKETS},
         "horizons": horizons,
         "families": families,
         "calibration": calibration,

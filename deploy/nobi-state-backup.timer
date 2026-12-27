@@ -1,0 +1,39 @@
+# /etc/systemd/system/nobi-state-backup.timer
+#
+# Daily at 02:40 in the machine's local timezone. Measured on the live box
+# (2026-12-27): that host runs **UTC**, so the slot lands at 02:44 UTC after the
+# randomized delay — 06:10 Tehran, well clear of the 03:00-04:00 Tehran tier window
+# anyway. A run costs ~22 s wall and ~525 MB RSS, so the slot is about tidiness
+# rather than contention; if you want it pinned regardless of host timezone, replace
+# the OnCalendar line with `OnCalendar=*-*-* 02:40:00 Asia/Tehran` (systemd >= 240).
+# That time is chosen against two neighbours:
+#
+#   * Nobitex recomputes the volume tier between 03:00 and 04:00 — a backup is
+#     read-only, but the fee/tier window is when the operator is most likely to be
+#     reading the panel, and a slow disk then is a self-inflicted mystery.
+#   * the market archive and the journal diagnostic timers run on short cadences;
+#     they hold no lock this job needs, but 02:40 is the quietest slot of the day.
+#
+# Persistent=true is the important line: if the box is down at 02:40, systemd runs
+# the job as soon as it is back. A daily backup that only runs when the machine
+# happens to be up is a backup that is missing exactly after the incident.
+#
+# Install:  sudo cp deploy/nobi-state-backup.timer /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now nobi-state-backup.timer
+# Check:    systemctl list-timers --all | grep nobi-state-backup
+#           systemctl cat nobi-state-backup.timer
+
+[Unit]
+Description=nobiTrader state backup, daily at 02:40 (persistent across downtime)
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+
+[Timer]
+OnCalendar=*-*-* 02:40:00
+# Spread across a small fleet / after a VM resume, without leaving the 02:xx hour.
+RandomizedDelaySec=300
+AccuracySec=1min
+Persistent=true
+Unit=nobi-state-backup.service
+
+[Install]
+WantedBy=timers.target

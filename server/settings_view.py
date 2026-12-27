@@ -23,6 +23,7 @@ from typing import Any
 import auth
 import coin_metadata
 import fa_engine
+import fees
 import journal
 import nobitex_metadata
 import notify
@@ -89,6 +90,32 @@ def weights() -> dict[str, Any]:
             "source": "fa_engine.FA_ENGINE.WEIGHTS",
             "note": "fundamental sub-scores; only used when live FA is available",
         },
+    }
+
+
+def fee_schedule() -> dict[str, Any]:
+    """The four per-leg rates actually charged, and where they came from.
+
+    Read-only on purpose, like the rest of this module. Nobitex's tier follows the
+    account's 30-day volume, so the operator sets the rate itself
+    (`NBX_FEE_USDT_TAKER` and friends) and redeploys. Anything written at runtime
+    would make `config_hash` — and therefore every comparison between a backtest
+    and live — meaningless.
+    """
+    described = fees.describe()
+    return {
+        "values": {
+            "rates": described["rates"],
+            "round_trip_pct": described["round_trip_pct"],
+            "default_market": described["default_market"],
+            "per_leg_default": fees.FEE_PCT,
+        },
+        "defaulted": described["defaulted"],
+        "source": described["source"],
+        "pricing_url": described["pricing_url"],
+        "env": described["env"],
+        "note": ("the rate follows the symbol's quote market; anything listed in "
+                 "`defaulted` is still the published base-tier figure"),
     }
 
 
@@ -249,6 +276,7 @@ def snapshot(*, upstream: dict[str, Any] | None = None) -> dict[str, Any]:
         "weights": weights(),
         "thresholds": thresholds(),
         "risk_limits": risk_limits(),
+        "fees": fee_schedule(),
         "flags": flags(),
         "secrets": secrets(),
         "providers": providers(upstream),

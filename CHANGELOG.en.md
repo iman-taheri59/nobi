@@ -2,6 +2,95 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **A daily backup that is verified and pruned (R‑12):** `scripts/state_backup.py`
+  existed and the guide told operators to run it by hand — nobody runs a thing
+  daily by hand, and the journal has passed 400 MB. Two units ship:
+  `deploy/nobi-state-backup.service` and `.timer`. It runs at 02:40 local (before
+  the 03:00–04:00 window in which Nobitex recomputes the fee tier), with
+  `Persistent=true` so a run missed while the box was down happens on boot, and
+  it does not depend on `nobi.service`.
+- **The archive is proved, not assumed:** every run re-opens the archive it just
+  wrote, checks each database against the manifest's SHA-256 and size, and runs
+  `PRAGMA integrity_check` on the extracted copy (`verify_archive()` plus a
+  `verify` subcommand). A backup nobody has opened is a hypothesis.
+- **Retention is 7 daily / 4 weekly:** `prune()` is the *union* of the two sets
+  (not two independent deletions), always protects the archive of the current
+  run, and only ever deletes files it named itself
+  (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`) — an operator's hand copy is never
+  touched. `NBX_BACKUP_DIR` sets the deployment's default path.
+- **A failed backup is visible without Telegram:** every run — success or failure —
+  atomically writes `backup-state.json` next to the archives, and three places read
+  it: `GET /api/health` (a `backup` block: `ok`/`failed`/`stale`/`missing` plus age
+  and size), a `backup` row in `scripts/check_deploy.py`, and a new
+  `state_backup.py status` subcommand (exit 1 when the last run failed). The reason:
+  the first version's only failure channel was a Telegram bot that does not exist
+  yet, and a backup that can fail silently is R‑12 in a different coat. `missing` is
+  a signal too — no timer, or the timer never ran.
+- **Verified on the box (2026-12-27):** the timer was installed and one real run
+  produced a **73 MB** archive from a 430 MB journal (5.9×), `verified=3db`, in
+  22 s with a 525 MB peak RSS. Retention saw 65 archives, kept 10 (7 daily +
+  3 weekly) and deleted 55 ⇒ **2.1 GB freed**; steady state ≈ 730 MB. The host is
+  UTC, so `OnCalendar=02:40` fires at 02:44 UTC (the unit says so and shows how to
+  pin it).
+- **Telegram alert from the job itself:** failures (or successes, with
+  `--notify-success`) go out through `NBX_TELEGRAM_TOKEN`/`NBX_TELEGRAM_CHAT_ID`
+  using the standard library and *without* importing `server/notify.py` — this
+  job has to run when the app is down. Missing keys are not a failure:
+  `alert: not-configured`.
+- **Machine-readable result:** `backup --json` prints one JSON object with the
+  verification and retention outcome and exits non-zero on failure; the existing
+  plain output (the archive path) is unchanged for `update_arvan.sh`.
+- **Docs and tests:** a new "الف‑۲" section in `docs/deploy-arvan-cloud.md`
+  (install, `systemctl list-timers`, run-it-now, the three stages) and
+  `test_state_backup_job.py` (25 tests: verification, tampering, retention, the
+  alert, exit codes, a real restore from the archive that run wrote, and the unit
+  files themselves).
+
+- **Fees are per-market and configurable:** Nobitex does not charge a flat rate.
+  The per-leg fee depends on the quote market (toman/USDT), on maker vs taker,
+  and on the 30-day volume tier — and **only the rates** are configurable, not
+  the tier. The official schedule is transcribed in
+  `server/fees.py` (source: `https://nobitex.ir/pricing/`, 2026-12-27): USDT
+  base 0.10 % maker / 0.13 % taker, IRT 0.25 % either way, plus six VIP tiers.
+  The previous `FEE_PCT = 0.002` was wrong in **both** directions (35 % too high
+  for the USDT book, 25 % too low for the toman book).
+- **Configuration: four rates, no tier.** `NBX_FEE_USDT_TAKER` /
+  `NBX_FEE_USDT_MAKER` / `NBX_FEE_IRT_TAKER` / `NBX_FEE_IRT_MAKER` set each cell
+  directly (a fraction of notional, e.g. `0.0011` for 0.11 %). There is
+  **every rate defaults to the published `base` row** (USDT 0.10/0.13, IRT
+  0.25/0.25), so a stock install charges the base-tier fee. There is
+  deliberately no tier setting: the tier follows the account's 30-day volume and
+  moves daily, so the operator writes down the rate actually charged. The
+  published seven-tier table remains reference only (`fees.PUBLISHED` /
+  `published_schedule()`). Any invalid value (negative, non-finite, ≥ 5 %) is
+  refused with a warning and the previous value kept; `fees.defaulted()` says
+  which rates are still the published base figure.
+- **Charged, not just declared:** the journal takes each row's fee from that
+  symbol's quote market and stores it in the row's own `fee_pct`
+  (`simulate_long(fee_pct=…)`); the paper broker charges the order symbol's
+  market; the browser bundle models the USDT rate for its backend-free preview.
+- **Visibility:** `/api/settings` now returns a `fees` block with the four live
+  rates, each market's round-trip percent, `defaulted` (which rates are still the
+  base figure), a `source` and the `pricing_url`. There is deliberately no
+  runtime write: the rate follows the account's tier, so changing it is an env
+  change — which keeps `config_hash` and every backtest/live comparison
+  meaningful.
+- **Reporting split per market:** `journal.summary` now returns a `by_market`
+  block — per quote market: `n`, `hit`, `exp_gross`, `exp_net`, `coverage`,
+  `vpf_gross`, the rate in force, and `fee_pct_seen` (the fee values actually
+  stored on those rows — the honest answer to R‑29). The performance page's
+  expectancy card prints both net numbers under the blended one. Reason: a toman
+  row pays 0.50 % round trip against 0.26 %, so one blended number hid a 0.22 R
+  difference — the same size as the effects being measured.
+- **Tests:** `server/tests/test_fee_schedule.py` (21 tests) pins the published
+  schedule (as reference), the absence of a tier key, override precedence, env
+  re-read, validation, symbol→market detection, and the
+  actual charge in journal and broker; four earlier tests that hardcoded 0.4 %
+  now derive the number from the same table so the next schedule change does not
+  break them.
+
 ## 3.3.1
 
 - **The scan-age ceiling is derived, not fixed (root cause of 63 % of refusals):**

@@ -82,6 +82,7 @@ def main() -> int:
         "server/tests/test_review_phase3_regressions.py",
         "server/tests/test_api_conformance.py::test_a_partially_filled_market_order_is_not_reported_as_full",
         "server/tests/test_state_backup.py",
+        "server/tests/test_state_backup_job.py",
         "server/tests/test_operations_api.py",
         "server/tests/test_install_api.py",
         "server/tests/test_install_wizard.py",

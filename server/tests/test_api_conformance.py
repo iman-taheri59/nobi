@@ -612,7 +612,9 @@ def test_two_orders_on_one_market_in_the_same_millisecond_both_exist(tmp_path, m
     assert a.id != c.id
     assert len([p for p in b.positions.values() if p.state != "CLOSED"]) == 2
     # And the ledger knows about both, not just the last one.
-    assert b.cash == pytest.approx(100_000 - 2 * a.size_usd * (1 + 0.002), abs=0.02)
+    from fees import per_leg
+
+    assert b.cash == pytest.approx(100_000 - 2 * a.size_usd * (1 + per_leg("USDT")), abs=0.02)
 
 
 def test_fixture_candles_keep_epoch_seconds(tmp_path, monkeypatch):
@@ -781,7 +783,7 @@ def test_risk_state_reports_the_account_the_gates_use(tmp_path, monkeypatch):
     d = _client().get("/api/risk/state").json()
     assert d["equity"] == pytest.approx(b.equity)
     assert d["start_equity"] == pytest.approx(100_000.0)
-    assert d["equity"] != pytest.approx(100_000.0)      # fees moved it
+    assert d["equity"] != pytest.approx(100_000.0, abs=0.01)   # fees moved it
     assert d["equity_source"] == "paper-broker"
 
 # --------------------------------------------------------------------------- #
