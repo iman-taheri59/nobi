@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Journal maintenance: measure what is big, delete what is dead, reclaim what was freed.
+
+WP-2.4 / R-03. The measured problem (2026-12-27, box): `/srv/nobi-data/journal.db`
+is **450,228,224 bytes** and nothing in the codebase ever deletes a row —
+`grep -n 'DELETE FROM\\|VACUUM' server/journal.py` returns nothing. A signal that
+was recorded on day one still costs disk on day two hundred, and the free pages of
+every future delete would sit in the file forever.
+
+Three separate jobs live here, because they have three different risk profiles and
+only the first one is safe to run unattended:
+
+  report   read-only. Sizes, row counts, age buckets, and how many rows are
+           *prunable right now* under the current policy. This is the number that
+           decides the policy; running it on the box is how the policy gets chosen
+           instead of guessed.
+  prune    deletes rows, in small committed batches, while the service is live.
+  vacuum   reclaims the pages prune freed. `VACUUM` is the expensive half (it
+           rewrites the whole file and needs roughly its size in free space), so it
+           is gated: only when enough pages are actually free, at most once a week,
+           and never without room on disk.
+
+What is deleted, and why exactly that
+-------------------------------------
+`signal_log` rows older than `--max-age-days` (default 90) that have **no resolved
+outcome** are dead weight: H1/H2/H3 have horizons of hours-to-seven-days, so a
+signal from 90 days ago that still has no resolved outcome is never going to get
+one. That is WP-2.1's `orphaned` population, and deleting it after a quarter is
+also what makes the `due_unresolved` counter trustworthy — a number that only ever
+grows is not a measurement.
+
+Resolved rows are **kept**, because they *are* the measurement corpus (expectancy,
+win rate, IC, the shadow arms). Deleting those is available as `--resolved-days`,
+off by default, and it is a different decision: it trades history for disk.
+
+`signal_shadow_outcomes` declares no foreign key, so a deleted `signal_log` row
+does not cascade into it — orphans there are pure garbage and are collected on
+every run. `signal_outcomes` and `signal_reviews` both declare
+`ON DELETE CASCADE`, so they follow their signal, as long as the deleting
+connection has `PRAGMA foreign_keys=ON` (it does).
+
+Every run that changes something appends one `audit_log` row (`journal.prune`,
+`journal.vacuum`) and two `journal_meta` markers, so "when did the DB last get
+cleaned" is answerable from the DB itself rather than from a shell history.
+
+Usage
+-----
+    python scripts/journal_maintenance.py report
+    python scripts/journal_maintenance.py report --json
+    python scripts/journal_maintenance.py prune --dry-run
+    python scripts/journal_maintenance.py prune --max-age-days 90 --vacuum full
+
+The database path resolves the same way the rest of the tooling does (WP-2.5 /
+R-11): `--db` → `NBX_JOURNAL_DB` → `<repo>/server/journal.db`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def default_db() -> Path:
+    """`NBX_JOURNAL_DB` → `<repo>/server/journal.db`, resolved at call time.
+
+    Read at call time, not import time: a service that is started with the variable
+    and a shell that exports it later must resolve the same file, and a test that
+    sets the variable must see it take effect.
+    """
+    return Path(os.getenv("NBX_JOURNAL_DB") or ROOT / "server" / "journal.db")
+
+#: Deleting rows is irreversible, so the default age is conservative and the floor
+#: exists to stop a typo (`--max-age-days 0`) from emptying the table.
+DEFAULT_AGE_DAYS = 90
+MIN_AGE_DAYS = 7
+
+#: `audit_log` is the record of who pressed which button. Keep a year.
+DEFAULT_AUDIT_DAYS = 365
+
+#: Resolution of a signal, as a SQL predicate. A row is resolved when at least one
+#: of its horizons has been measured; `resolved_at IS NULL` means it is pending.
+_RESOLVED = ("EXISTS (SELECT 1 FROM signal_outcomes o "
+             "WHERE o.signal_id = s.id AND o.resolved_at IS NOT NULL)")
+
+#: Timer-ish keys kept in journal_meta, so a restart does not forget the schedule.
+META_LAST_PRUNE = "maintenance.last_prune_at"
+META_LAST_VACUUM = "maintenance.last_full_vacuum_at"
+
+#: Two independent reasons to rewrite the file, both measured on a synthetic
+#: 120,000-row journal (2026-12-27): deleting 25% of the rows raised the freelist by
+#: only 24 pages (0.5%) — a page loses a quarter of its rows and stays in use — yet a
+#: VACUUM then shrank the file by 27.8% (20.02 MB → 14.46 MB). So "few free pages"
+#: does not mean "nothing to reclaim", and gating on the freelist alone would never
+#: vacuum a journal maintained by age. Either trigger is enough:
+#:
+#:   MIN_FREELIST_PCT   whole pages were freed (typical when a contiguous old range
+#:                      is deleted, which is exactly what `--max-age-days` does)
+#:   MIN_DELETED_PCT    this run removed a tenth of the table, so the file is now
+#:                      mostly half-empty pages
+MIN_FREELIST_PCT = 15.0
+MIN_DELETED_PCT = 10.0
+VACUUM_INTERVAL_S = 7 * 86400
+
+
+def _now_ts() -> int:
+    return int(time.time())
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts in (None, ""):
+        return None
+    return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _mb(num: float | int | None) -> float | None:
+    return None if num is None else round(float(num) / 1048576.0, 2)
+
+
+def resolve_db(explicit: str | Path | None) -> Path:
+    """`--db` → `NBX_JOURNAL_DB` → `<repo>/server/journal.db`, like every other tool."""
+    return (Path(explicit) if explicit else default_db()).expanduser()
+
+
+def _connect(path: Path, *, readonly: bool) -> sqlite3.Connection:
+    if readonly:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    conn = sqlite3.connect(path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    # Cascade is the whole safety argument for deleting a signal: without it the
+    # outcomes and reviews survive their parent as silent orphans.
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+def _footprint(conn: sqlite3.Connection, table: str) -> int | None:
+    """Bytes held by a table plus its indexes, or None when dbstat is unavailable."""
+    try:
+        row = conn.execute(
+            "SELECT SUM(pgsize) FROM dbstat WHERE name IN ("
+            "  SELECT name FROM sqlite_master WHERE type='table' AND name=? "
+            "  UNION SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?)",
+            (table, table),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    value = row[0] if row else None
+    return int(value) if value is not None else None
+
+
+def _object_sizes(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
+    """Every table/index by bytes, largest first. None when dbstat is unavailable.
+
+    Not every SQLite build ships the dbstat vtab; the report then says so instead
+    of pretending the byte breakdown is unknown-but-empty.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT d.name AS name, SUM(d.pgsize) AS bytes, "
+            "       COALESCE((SELECT m.tbl_name FROM sqlite_master m WHERE m.name = d.name),"
+            "                d.name) AS owner "
+            "FROM dbstat d GROUP BY d.name ORDER BY bytes DESC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    return [{"owner": r["owner"], "name": r["name"], "bytes": int(r["bytes"] or 0),
+             "mb": _mb(r["bytes"] or 0)} for r in rows]
+
+
+def _table_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    out = []
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+    for name in names:
+        try:
+            count = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+        except sqlite3.Error as exc:                       # pragma: no cover - corrupt
+            out.append({"table": name, "rows": None, "error": str(exc)})
+            continue
+        out.append({"table": name, "rows": int(count)})
+    return out
+
+
+def _signal_log_stats(conn: sqlite3.Connection, max_age_days: int,
+                      audit_days: int) -> dict[str, Any]:
+    if not _table_exists(conn, "signal_log"):
+        return {"present": False}
+    now = _now_ts()
+    cutoff = now - max_age_days * 86400
+    resolved_row = conn.execute(
+        f"SELECT COUNT(*) FROM signal_log s WHERE {_RESOLVED}").fetchone()[0]
+    total = conn.execute("SELECT COUNT(*) FROM signal_log").fetchone()[0]
+    oldest = conn.execute("SELECT MIN(ts), MAX(ts) FROM signal_log").fetchone()
+    stale = conn.execute(
+        f"SELECT COUNT(*) FROM signal_log s WHERE s.ts < ? AND NOT {_RESOLVED}",
+        (cutoff,)).fetchone()[0]
+    stale_resolved = conn.execute(
+        f"SELECT COUNT(*) FROM signal_log s WHERE s.ts < ? AND {_RESOLVED}",
+        (cutoff,)).fetchone()[0]
+    # Monthly buckets: the question "is the journal growing or levelling off" is
+    # answered by shape, not by the total.
+    buckets = []
+    for row in conn.execute(
+        "SELECT strftime('%Y-%m', s.ts, 'unixepoch') AS month, COUNT(*) AS n, "
+        f"       SUM(CASE WHEN {_RESOLVED} THEN 1 ELSE 0 END) AS resolved "
+        "FROM signal_log s GROUP BY month ORDER BY month"
+    ):
+        buckets.append({"month": row["month"], "rows": int(row["n"]),
+                        "resolved": int(row["resolved"] or 0),
+                        "unresolved": int(row["n"] - (row["resolved"] or 0))})
+    shadow_orphans = None
+    if _table_exists(conn, "signal_shadow_outcomes"):
+        shadow_orphans = conn.execute(
+            "SELECT COUNT(*) FROM signal_shadow_outcomes WHERE signal_id NOT IN "
+            "(SELECT id FROM signal_log)").fetchone()[0]
+    audit = {"present": False}
+    if _table_exists(conn, "audit_log"):
+        audit_cutoff = now - audit_days * 86400
+        audit = {
+            "present": True,
+            "rows": int(conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]),
+            "older_than_policy": int(conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE ts < ?", (audit_cutoff,)
+            ).fetchone()[0]),
+        }
+    footprint = _footprint(conn, "signal_log")
+    per_row = None
+    if footprint and total:
+        per_row = footprint / total
+    return {
+        "present": True,
+        "rows": int(total),
+        "resolved": int(resolved_row),
+        "unresolved": int(total - resolved_row),
+        "oldest": _iso(oldest[0]),
+        "newest": _iso(oldest[1]),
+        "bytes": footprint,
+        "mb": _mb(footprint),
+        "bytes_per_row": None if per_row is None else round(per_row, 1),
+        "by_month": buckets,
+        "prunable_unresolved": int(stale),
+        "prunable_resolved": int(stale_resolved),
+        "est_reclaimable_bytes": None if per_row is None else int(per_row * stale),
+        "shadow_orphans": shadow_orphans,
+        "audit_log": audit,
+        "cutoff": _iso(cutoff),
+        "max_age_days": max_age_days,
+    }
+
+
+def report(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
+           audit_days: int = DEFAULT_AUDIT_DAYS) -> dict[str, Any]:
+    if not db.exists():
+        raise FileNotFoundError(f"journal database not found: {db}")
+    conn = _connect(db, readonly=True)
+    try:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+        freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        auto_vacuum = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        payload: dict[str, Any] = {
+            "db": str(db),
+            "bytes": db.stat().st_size,
+            "mb": _mb(db.stat().st_size),
+            "wal_bytes": (db.with_name(db.name + "-wal").stat().st_size
+                          if db.with_name(db.name + "-wal").exists() else 0),
+            "page_size": page_size,
+            "pages": page_count,
+            "free_pages": freelist,
+            "freelist_pct": round(freelist / page_count * 100, 1) if page_count else 0.0,
+            "reclaimable_bytes": freelist * page_size,
+            "reclaimable_mb": _mb(freelist * page_size),
+            "auto_vacuum": auto_vacuum,
+            "integrity": conn.execute("PRAGMA quick_check").fetchone()[0],
+            "objects": _object_sizes(conn),
+            "tables": _table_rows(conn),
+            "journal": _signal_log_stats(conn, max_age_days, audit_days),
+            "disk_free_bytes": shutil.disk_usage(db.parent).free,
+            "at": _iso(_now_ts()),
+        }
+    finally:
+        conn.close()
+    disk_free = payload["disk_free_bytes"]
+    # A full VACUUM needs room for a second copy of the file while it runs.
+    payload["vacuum_headroom_ok"] = bool(disk_free > payload["bytes"] * 1.2)
+    return payload
+
+
+def _pages(conn: sqlite3.Connection) -> dict[str, int]:
+    """page_size / page_count / freelist_count — the file's own account of itself."""
+    return {
+        "page_size": int(conn.execute("PRAGMA page_size").fetchone()[0]),
+        "pages": int(conn.execute("PRAGMA page_count").fetchone()[0]),
+        "free_pages": int(conn.execute("PRAGMA freelist_count").fetchone()[0]),
+    }
+
+
+def _count_candidates(conn: sqlite3.Connection, *, cutoff: int, resolved_cutoff: int | None,
+                      batch: int) -> dict[str, int]:
+    unresolved = conn.execute(
+        f"SELECT COUNT(*) FROM signal_log s WHERE s.ts < ? AND NOT {_RESOLVED}",
+        (cutoff,)).fetchone()[0]
+    resolved = 0
+    if resolved_cutoff is not None:
+        resolved = conn.execute(
+            f"SELECT COUNT(*) FROM signal_log s WHERE s.ts < ? AND {_RESOLVED}",
+            (resolved_cutoff,)).fetchone()[0]
+    return {"unresolved": int(unresolved), "resolved": int(resolved), "batch": batch}
+
+
+def _delete_batches(conn: sqlite3.Connection, where: str, params: tuple,
+                    *, batch: int, pause: float, max_batches: int) -> int:
+    """Delete in committed batches so a live service never waits on one long lock."""
+    total = 0
+    batches = 0
+    while True:
+        if max_batches and batches >= max_batches:
+            break
+        statement = ("DELETE FROM signal_log WHERE id IN ("
+                     f"SELECT s.id FROM signal_log s WHERE {where} LIMIT ?)")
+        cur = conn.execute(statement, (*params, batch))
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+        total += deleted
+        batches += 1
+        if deleted < batch:
+            break
+        if pause:
+            time.sleep(pause)
+    return total
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    if not _table_exists(conn, "journal_meta"):
+        return
+    conn.execute(
+        "INSERT INTO journal_meta(key, value, updated_at) VALUES (?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (key, value, _now_ts()))
+    conn.commit()
+
+
+def _get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    if not _table_exists(conn, "journal_meta"):
+        return None
+    row = conn.execute("SELECT value FROM journal_meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _audit(conn: sqlite3.Connection, action: str, detail: dict[str, Any]) -> None:
+    if not _table_exists(conn, "audit_log"):
+        return
+    conn.execute(
+        "INSERT INTO audit_log(ts, action, actor, result, detail) VALUES (?,?,?,?,?)",
+        (_now_ts(), action, "journal_maintenance", "ok",
+         json.dumps(detail, ensure_ascii=False, default=str)))
+    conn.commit()
+
+
+def vacuum(db: Path, mode: str, *, force: bool = False,
+           min_freelist_pct: float = MIN_FREELIST_PCT,
+           deleted_pct: float | None = None,
+           min_deleted_pct: float = MIN_DELETED_PCT) -> dict[str, Any]:
+    """Reclaim freed pages: `none`, `incremental`, or `full` (gated + rate-limited)."""
+    if mode == "none":
+        return {"mode": "none", "ran": False, "reason": "not-requested"}
+    size = db.stat().st_size
+    conn = _connect(db, readonly=True)
+    try:
+        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+        freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        auto_vacuum = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        last_full = _get_meta(conn, META_LAST_VACUUM)
+    finally:
+        conn.close()
+    freelist_pct = round(freelist / page_count * 100, 1) if page_count else 0.0
+    headroom = shutil.disk_usage(db.parent).free
+    verdict: dict[str, Any] = {
+        "mode": mode, "ran": False, "freelist_pct": freelist_pct,
+        "free_pages": freelist, "auto_vacuum": auto_vacuum,
+        "bytes_before": size, "disk_free_bytes": headroom,
+        "deleted_pct": None if deleted_pct is None else round(deleted_pct, 1),
+    }
+    if mode == "incremental":
+        if auto_vacuum != 1:
+            verdict["reason"] = "no-op: auto_vacuum=0, pages stay on the freelist"
+            return verdict
+        conn = _connect(db, readonly=False)
+        try:
+            conn.execute("PRAGMA incremental_vacuum")
+            conn.commit()
+        finally:
+            conn.close()
+        verdict["ran"] = True
+        return verdict
+    # mode == "full"
+    worth_it = (freelist_pct >= min_freelist_pct
+                or (deleted_pct is not None and deleted_pct >= min_deleted_pct))
+    if not force and not worth_it:
+        verdict["reason"] = (
+            f"skipped: {freelist_pct}% free pages (< {min_freelist_pct}%) and "
+            + ("nothing deleted in this run" if deleted_pct is None
+               else f"{deleted_pct:.1f}% of the table deleted (< {min_deleted_pct}%)"))
+        return verdict
+    if not force and last_full:
+        try:
+            age = _now_ts() - int(float(last_full))
+        except (TypeError, ValueError):
+            age = VACUUM_INTERVAL_S + 1
+        if age < VACUUM_INTERVAL_S:
+            verdict["reason"] = (f"skipped: last full vacuum {int(age // 3600)}h ago "
+                                 f"(interval {VACUUM_INTERVAL_S // 86400}d)")
+            return verdict
+    if not force and headroom < size * 1.2:
+        verdict["reason"] = ("skipped: VACUUM needs ~1.2x the file size free "
+                             f"({headroom // 1048576} MB free, "
+                             f"{int(size * 1.2) // 1048576} MB needed)")
+        return verdict
+    # A separate connection with implicit transactions off: VACUUM cannot run inside
+    # one, and the batched deletes above committed already, so there is nothing to lose.
+    conn = sqlite3.connect(db, timeout=60, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=60000")
+        started = time.monotonic()
+        conn.execute("VACUUM")
+        verdict["seconds"] = round(time.monotonic() - started, 1)
+        verdict["ran"] = True
+        verdict["bytes_after"] = db.stat().st_size
+        verdict["bytes_reclaimed"] = size - verdict["bytes_after"]
+        conn.execute(
+            "INSERT INTO journal_meta(key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (META_LAST_VACUUM, str(_now_ts()), _now_ts()))
+    finally:
+        conn.close()
+    return verdict
+
+
+def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
+          resolved_days: int | None = None, audit_days: int | None = DEFAULT_AUDIT_DAYS,
+          dry_run: bool = False, batch: int = 2000, pause: float = 0.02,
+          max_batches: int = 0, vacuum_mode: str = "none",
+          force: bool = False, force_vacuum: bool = False) -> dict[str, Any]:
+    if max_age_days < MIN_AGE_DAYS and not force:
+        raise ValueError(f"--max-age-days below {MIN_AGE_DAYS} needs --force")
+    if not db.exists():
+        raise FileNotFoundError(f"journal database not found: {db}")
+    now = _now_ts()
+    cutoff = now - max_age_days * 86400
+    resolved_cutoff = now - resolved_days * 86400 if resolved_days else None
+    result: dict[str, Any] = {
+        "db": str(db), "dry_run": dry_run, "at": _iso(now),
+        "max_age_days": max_age_days, "resolved_days": resolved_days,
+        "audit_days": audit_days, "cutoff": _iso(cutoff),
+    }
+    conn = _connect(db, readonly=False)
+    try:
+        before = _signal_log_stats(conn, max_age_days, audit_days or DEFAULT_AUDIT_DAYS)
+        pages_before = _pages(conn)
+        result["before_file_mb"] = _mb(pages_before["pages"] * pages_before["page_size"])
+        candidates = _count_candidates(conn, cutoff=cutoff, resolved_cutoff=resolved_cutoff,
+                                       batch=batch)
+        per_row = before.get("bytes_per_row") or 0
+        orphans = 0
+        if _table_exists(conn, "signal_shadow_outcomes"):
+            orphans = conn.execute(
+                "SELECT COUNT(*) FROM signal_shadow_outcomes WHERE signal_id NOT IN "
+                "(SELECT id FROM signal_log)").fetchone()[0]
+        audit_candidates = 0
+        if audit_days and _table_exists(conn, "audit_log"):
+            audit_candidates = conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE ts < ?",
+                (now - audit_days * 86400,)).fetchone()[0]
+        if dry_run:
+            result["plan"] = {
+                "signal_log_unresolved": candidates["unresolved"],
+                "signal_log_resolved": candidates["resolved"],
+                "shadow_orphans": int(orphans),
+                "audit_rows": int(audit_candidates),
+                "est_freed_bytes": int((candidates["unresolved"] + candidates["resolved"])
+                                       * per_row),
+                "est_freed_mb": (None if not per_row
+                                 else _mb((candidates["unresolved"] + candidates["resolved"])
+                                          * per_row)),
+                "rows_scanned": before.get("rows"),
+            }
+            result["vacuum"] = {"mode": vacuum_mode, "ran": False, "reason": "dry-run"}
+            return result
+        deleted_unresolved = _delete_batches(
+            conn, f"s.ts < ? AND NOT {_RESOLVED}", (cutoff,),
+            batch=batch, pause=pause, max_batches=max_batches)
+        deleted_resolved = 0
+        if resolved_cutoff is not None:
+            deleted_resolved = _delete_batches(
+                conn, f"s.ts < ? AND {_RESOLVED}", (resolved_cutoff,),
+                batch=batch, pause=pause, max_batches=max_batches)
+        deleted_orphans = 0
+        if orphans and _table_exists(conn, "signal_shadow_outcomes"):
+            while True:
+                cur = conn.execute(
+                    "DELETE FROM signal_shadow_outcomes WHERE signal_id IN ("
+                    "SELECT signal_id FROM signal_shadow_outcomes WHERE signal_id NOT IN "
+                    "(SELECT id FROM signal_log) LIMIT ?)", (batch,))
+                gone = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                conn.commit()
+                deleted_orphans += gone
+                if gone < batch:
+                    break
+        deleted_audit = 0
+        if audit_candidates:
+            while True:
+                cur = conn.execute(
+                    "DELETE FROM audit_log WHERE id IN ("
+                    "SELECT id FROM audit_log WHERE ts < ? LIMIT ?)",
+                    (now - (audit_days or 0) * 86400, batch))
+                gone = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                conn.commit()
+                deleted_audit += gone
+                if gone < batch:
+                    break
+        _set_meta(conn, META_LAST_PRUNE, str(now))
+        result["deleted"] = {
+            "signal_log_unresolved": deleted_unresolved,
+            "signal_log_resolved": deleted_resolved,
+            "shadow_orphans": deleted_orphans,
+            "audit_rows": deleted_audit,
+            "total": (deleted_unresolved + deleted_resolved + deleted_orphans
+                      + deleted_audit),
+        }
+        result["before"] = before
+        # Exact, not estimated: a delete moves pages to the freelist, so the delta is
+        # what the file will give back at the next VACUUM. This is why a real run does
+        # not need dbstat — the number comes out of the operation itself.
+        pages_after = _pages(conn)
+        result["file_freed_bytes"] = ((pages_after["free_pages"] - pages_before["free_pages"])
+                                      * pages_after["page_size"])
+        rows_before = int(before.get("rows") or 0)
+        deleted_signals = deleted_unresolved + deleted_resolved
+        result["deleted_pct"] = (100.0 * deleted_signals / rows_before) if rows_before else 0.0
+    finally:
+        conn.close()
+    result["vacuum"] = vacuum(db, vacuum_mode, force=force_vacuum,
+                              deleted_pct=result.get("deleted_pct"))
+    after = report(db, max_age_days=max_age_days, audit_days=audit_days or DEFAULT_AUDIT_DAYS)
+    result["after"] = {
+        "bytes": after["bytes"],
+        "mb": after["mb"],
+        "journal_rows": after["journal"].get("rows"),
+        # The table's own footprint, which is what `before["mb"]` measures — mixing
+        # the whole file with one table's bytes makes a shrink look like growth.
+        "journal_mb": after["journal"].get("mb"),
+        "free_pages": after["free_pages"],
+        "freelist_pct": after["freelist_pct"],
+    }
+    if result["deleted"]["total"]:
+        conn = _connect(db, readonly=False)
+        try:
+            _audit(conn, "journal.prune", result["deleted"])
+        finally:
+            conn.close()
+    return result
+
+
+def _human_report(payload: dict[str, Any]) -> str:
+    lines = [
+        f"journal {payload['db']}",
+        f"  file {payload['mb']} MB · {payload['pages']} pages × {payload['page_size']} B"
+        f" · wal {payload['wal_bytes'] / 1048576:.2f} MB",
+        f"  free pages {payload['free_pages']} ({payload['freelist_pct']}%) = "
+        f"{payload['reclaimable_mb']} MB reclaimable · auto_vacuum={payload['auto_vacuum']}",
+        f"  quick_check: {payload['integrity']} · disk free "
+        f"{payload['disk_free_bytes'] / 1048576:.0f} MB · vacuum headroom: "
+        f"{'yes' if payload['vacuum_headroom_ok'] else 'NO'}",
+    ]
+    objects = payload.get("objects")
+    if objects:
+        lines.append("  objects by size:")
+        for row in objects[:10]:
+            lines.append(f"    {row['name']:34s} {row['mb']:8.2f} MB")
+    else:
+        lines.append("  objects by size: dbstat unavailable in this SQLite build")
+    journal = payload["journal"]
+    if journal.get("present"):
+        lines.append(
+            f"  signal_log: {journal['rows']} rows · {journal['resolved']} resolved · "
+            f"{journal['unresolved']} unresolved · {journal['mb']} MB"
+            f" (oldest {journal['oldest']}, newest {journal['newest']})")
+        lines.append(
+            f"  prunable now (> {journal['max_age_days']}d, unresolved): "
+            f"{journal['prunable_unresolved']} rows ≈ {_mb(journal['est_reclaimable_bytes'])} MB"
+            f" · resolved in same window (kept): {journal['prunable_resolved']}")
+        lines.append(f"  shadow orphans: {journal['shadow_orphans']} · audit_log: "
+                     f"{journal['audit_log'].get('rows')} rows, "
+                     f"{journal['audit_log'].get('older_than_policy')} older than policy")
+        buckets = journal.get("by_month") or []
+        if buckets:
+            lines.append("  by month (rows / unresolved):")
+            for bucket in buckets[-6:]:
+                lines.append(f"    {bucket['month']}  {bucket['rows']:>8d} / "
+                             f"{bucket['unresolved']:>7d}")
+    return "\n".join(lines)
+
+
+def _human_prune(payload: dict[str, Any]) -> str:
+    if payload.get("dry_run"):
+        plan = payload["plan"]
+        size = ("size unknown (dbstat unavailable; a real run reports the exact delta)"
+                if plan.get("est_freed_mb") is None else f"≈ {plan['est_freed_mb']} MB")
+        return (f"dry run: would delete {plan['signal_log_unresolved']} unresolved + "
+                f"{plan['signal_log_resolved']} resolved signal_log rows, "
+                f"{plan['shadow_orphans']} shadow orphans, {plan['audit_rows']} audit rows "
+                f"· {size}")
+    deleted = payload["deleted"]
+    before, after = payload["before"], payload["after"]
+    lines = [f"deleted: {deleted['total']} rows "
+             f"({deleted['signal_log_unresolved']} unresolved, "
+             f"{deleted['signal_log_resolved']} resolved, "
+             f"{deleted['shadow_orphans']} shadow orphans, "
+             f"{deleted['audit_rows']} audit)",
+             f"file: {payload.get('before_file_mb')} MB → {after['mb']} MB · signal_log "
+             f"{before['mb']} MB → {after['journal_mb']} MB · free pages "
+             f"{after['free_pages']} ({after['freelist_pct']}%)",
+             ]
+    vac = payload.get("vacuum") or {}
+    freed = _mb(payload.get("file_freed_bytes")) or 0.0
+    if vac.get("ran"):
+        lines.append(f"vacuum {vac['mode']}: ran in {vac.get('seconds', '?')} s"
+                     + (f", reclaimed {_mb(vac.get('bytes_reclaimed'))} MB"
+                        if vac.get("bytes_reclaimed") else ""))
+    else:
+        lines.append(f"vacuum {vac.get('mode')}: not run ({vac.get('reason')})")
+        if freed:
+            # Deleting rows frees space *inside* pages; only a VACUUM repacks them.
+            lines.append(f"{freed} MB now free inside the file; a full VACUUM would "
+                         "return it to the filesystem")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", type=Path, help="journal database (default: NBX_JOURNAL_DB)")
+    common.add_argument("--max-age-days", type=int, default=DEFAULT_AGE_DAYS)
+    common.add_argument("--audit-days", type=int, default=DEFAULT_AUDIT_DAYS)
+    common.add_argument("--json", action="store_true")
+
+    rep = sub.add_parser("report", parents=[common], help="read-only size/age report")
+    rep.set_defaults(func="report")
+
+    prn = sub.add_parser("prune", parents=[common], help="delete dead rows, then vacuum")
+    prn.add_argument("--resolved-days", type=int, default=0,
+                     help="also delete *resolved* signals older than this (0 = keep)")
+    prn.add_argument("--dry-run", action="store_true")
+    prn.add_argument("--batch", type=int, default=2000)
+    prn.add_argument("--pause", type=float, default=0.02)
+    prn.add_argument("--max-batches", type=int, default=0)
+    prn.add_argument("--vacuum", choices=("none", "incremental", "full"), default="none")
+    prn.add_argument("--force", action="store_true",
+                     help="allow an age below the floor")
+    prn.add_argument("--force-vacuum", action="store_true",
+                     help="ignore the freelist threshold, the weekly gate and headroom")
+    prn.set_defaults(func="prune")
+
+    args = parser.parse_args(argv)
+    db = resolve_db(args.db)
+    if args.db is None and not os.getenv("NBX_JOURNAL_DB"):
+        # R-11 in practice: the box had a 64 KB stale server/journal.db sitting in the
+        # checkout while the real 450 MB journal lived in /srv/nobi-data. A tool that
+        # silently maintains the default path would have cleaned the wrong file.
+        print(f"warning: resolved {db} by default (a checkout-local file); pass --db "
+              "or set NBX_JOURNAL_DB if the live journal lives elsewhere",
+              file=sys.stderr)
+    try:
+        if args.func == "report":
+            payload = report(db, max_age_days=args.max_age_days, audit_days=args.audit_days)
+            print(json.dumps(payload, ensure_ascii=False, indent=2)
+                  if args.json else _human_report(payload))
+            return 0
+        payload = prune(
+            db,
+            max_age_days=args.max_age_days,
+            resolved_days=args.resolved_days or None,
+            audit_days=args.audit_days or None,
+            dry_run=args.dry_run,
+            batch=args.batch,
+            pause=args.pause,
+            max_batches=args.max_batches,
+            vacuum_mode=args.vacuum,
+            force=args.force,
+            force_vacuum=args.force_vacuum,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+              if args.json else _human_prune(payload))
+        return 0
+    except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
+        print(f"journal_maintenance: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

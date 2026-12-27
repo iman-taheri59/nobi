@@ -1,0 +1,337 @@
+"""WP-2.4 / R-03: the journal must be able to get smaller.
+
+The measured problem is in the module docstring of `scripts/journal_maintenance.py`:
+450 MB journal, and `server/journal.py` contains no `DELETE` and no `VACUUM`. These
+tests pin the three properties that make unattended deletion defensible:
+
+* the *policy* — old rows with no resolved outcome go, resolved rows stay unless
+  someone asks for them in so many words;
+* the *cascade* — deleting a signal takes its outcomes and reviews with it, and the
+  shadow table (which declares no foreign key) gets its orphans collected;
+* the *gates* — `--dry-run` changes nothing, a typo'd age is refused, and a full
+  `VACUUM` does not run when nothing is free or when it ran this week.
+
+Every fixture here is a real SQLite file built by `journal.connect`, not a mock:
+the questions are about SQL behaviour (triggers, cascade, freelist), and a mock
+would answer a different question.
+"""
+from __future__ import annotations
+
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+for _extra in (ROOT / "server", ROOT / "scripts"):
+    if str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
+
+import journal  # noqa: E402
+import journal_maintenance as jm  # noqa: E402
+
+DAY = 86400
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+@pytest.fixture()
+def db(tmp_path: Path) -> Path:
+    path = tmp_path / "journal.db"
+    conn = journal.connect(path)
+    conn.close()
+    return path
+
+
+def _signal(conn: sqlite3.Connection, *, ts: int, symbol: str = "BTCIRT",
+            timeframe: str = "15m") -> int:
+    cur = conn.execute(
+        "INSERT INTO signal_log(ts, symbol, timeframe, direction, composite) "
+        "VALUES (?,?,?,?,?)", (ts, symbol, timeframe, "LONG", 1.0))
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def _outcome(conn: sqlite3.Connection, signal_id: int, *, resolved: bool,
+             horizon: str = "H1") -> None:
+    conn.execute(
+        "INSERT INTO signal_outcomes(signal_id, horizon_key, resolved_at) VALUES (?,?,?)",
+        (signal_id, horizon, _now() if resolved else None))
+
+
+def _shadow(conn: sqlite3.Connection, signal_id: int, risk_k: float = 1.0) -> None:
+    conn.execute(
+        "INSERT INTO signal_shadow_outcomes(signal_id, horizon_key, risk_k) VALUES (?,?,?)",
+        (signal_id, "H1", risk_k))
+
+
+def _review(conn: sqlite3.Connection, signal_id: int) -> None:
+    conn.execute(
+        "INSERT INTO signal_reviews(signal_id, actor_user_id, actor_username, tag, created_at)"
+        " VALUES (?,?,?,?,?)", (signal_id, 1, "nobi", "good", _now()))
+
+
+def _count(conn: sqlite3.Connection, table: str) -> int:
+    return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def test_report_counts_resolved_and_unresolved(db: Path) -> None:
+    conn = journal.connect(db)
+    old = _now() - 200 * DAY
+    resolved = _signal(conn, ts=old, symbol="AAAIRT")
+    _outcome(conn, resolved, resolved=True)
+    _signal(conn, ts=old, symbol="BBBIRT")
+    _signal(conn, ts=_now() - 2 * DAY, symbol="CCCIRT")
+    conn.commit()
+    conn.close()
+
+    payload = jm.report(db)
+
+    assert payload["journal"]["present"] is True
+    assert payload["journal"]["rows"] == 3
+    assert payload["journal"]["resolved"] == 1
+    assert payload["journal"]["unresolved"] == 2
+    # Only the 200-day-old row with no resolved outcome is prunable at the default age.
+    assert payload["journal"]["prunable_unresolved"] == 1
+    assert payload["journal"]["prunable_resolved"] == 1
+    assert payload["integrity"] == "ok"
+    assert payload["pages"] > 0
+
+
+def test_prune_deletes_unresolved_old_rows_only(db: Path) -> None:
+    conn = journal.connect(db)
+    old = _now() - 200 * DAY
+    dead = _signal(conn, ts=old, symbol="DEADIRT")
+    kept = _signal(conn, ts=old, symbol="KEPTIRT")
+    _outcome(conn, kept, resolved=True)
+    young = _signal(conn, ts=_now() - 3 * DAY, symbol="YOUNGIRT")
+    conn.commit()
+    conn.close()
+
+    payload = jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+
+    assert payload["deleted"]["signal_log_unresolved"] == 1
+    assert payload["deleted"]["signal_log_resolved"] == 0
+    conn = journal.connect(db)
+    remaining = {r[0] for r in conn.execute("SELECT id FROM signal_log")}
+    conn.close()
+    assert dead not in remaining
+    assert kept in remaining
+    assert young in remaining
+
+
+def test_resolved_rows_survive_until_asked(db: Path) -> None:
+    conn = journal.connect(db)
+    old = _now() - 400 * DAY
+    measured = _signal(conn, ts=old, symbol="MEASIRT")
+    _outcome(conn, measured, resolved=True)
+    conn.commit()
+    conn.close()
+
+    kept = jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+    assert kept["deleted"]["signal_log_resolved"] == 0
+    conn = journal.connect(db)
+    assert _count(conn, "signal_log") == 1
+    conn.close()
+
+    gone = jm.prune(db, max_age_days=90, resolved_days=365, audit_days=None,
+                   vacuum_mode="none")
+    assert gone["deleted"]["signal_log_resolved"] == 1
+    conn = journal.connect(db)
+    assert _count(conn, "signal_log") == 0
+    conn.close()
+
+
+def test_delete_cascades_to_outcomes_and_reviews(db: Path) -> None:
+    conn = journal.connect(db)
+    sid = _signal(conn, ts=_now() - 200 * DAY)
+    _outcome(conn, sid, resolved=False, horizon="H1")
+    _outcome(conn, sid, resolved=False, horizon="H2")
+    _review(conn, sid)
+    conn.commit()
+    assert _count(conn, "signal_outcomes") == 2
+    conn.close()
+
+    jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+
+    conn = journal.connect(db)
+    assert _count(conn, "signal_log") == 0
+    assert _count(conn, "signal_outcomes") == 0, "outcomes must not outlive their signal"
+    assert _count(conn, "signal_reviews") == 0, "reviews must not outlive their signal"
+    conn.close()
+
+
+def test_shadow_orphans_are_collected(db: Path) -> None:
+    conn = journal.connect(db)
+    live = _signal(conn, ts=_now() - 2 * DAY)
+    _shadow(conn, live)
+    # A shadow row whose signal no longer exists: the shadow table declares no
+    # foreign key, so nothing else in the system will ever remove it.
+    _shadow(conn, 999_999, risk_k=1.5)
+    conn.commit()
+    conn.close()
+
+    payload = jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+
+    assert payload["deleted"]["shadow_orphans"] == 1
+    conn = journal.connect(db)
+    ids = [r[0] for r in conn.execute("SELECT signal_id FROM signal_shadow_outcomes")]
+    conn.close()
+    assert ids == [live]
+
+
+def test_dry_run_changes_nothing(db: Path) -> None:
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 200 * DAY)
+    _signal(conn, ts=_now() - 200 * DAY, symbol="BBBIRT")
+    conn.commit()
+    conn.close()
+    size_before = db.stat().st_size
+
+    payload = jm.prune(db, max_age_days=90, audit_days=365, dry_run=True, vacuum_mode="full")
+
+    assert payload["dry_run"] is True
+    assert payload["plan"]["signal_log_unresolved"] == 2
+    assert payload["vacuum"]["ran"] is False
+    conn = journal.connect(db)
+    assert _count(conn, "signal_log") == 2
+    assert _count(conn, "audit_log") == 0, "a dry run must not write an audit row"
+    conn.close()
+    assert db.stat().st_size == size_before
+
+
+def test_age_floor_needs_force(db: Path) -> None:
+    with pytest.raises(ValueError, match="below 7"):
+        jm.prune(db, max_age_days=1, audit_days=None, vacuum_mode="none")
+
+
+def test_audit_rows_follow_their_own_policy(db: Path) -> None:
+    conn = journal.connect(db)
+    conn.execute("INSERT INTO audit_log(ts, action) VALUES (?,?)",
+                 (_now() - 400 * DAY, "old.action"))
+    conn.execute("INSERT INTO audit_log(ts, action) VALUES (?,?)", (_now(), "new.action"))
+    conn.commit()
+    conn.close()
+
+    payload = jm.prune(db, max_age_days=90, audit_days=365, vacuum_mode="none")
+
+    assert payload["deleted"]["audit_rows"] == 1
+    conn = journal.connect(db)
+    actions = {r[0] for r in conn.execute("SELECT action FROM audit_log")}
+    conn.close()
+    assert actions == {"new.action", "journal.prune"}, "the run records itself"
+
+
+def test_prune_writes_markers(db: Path) -> None:
+    jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+    conn = journal.connect(db)
+    assert jm._get_meta(conn, jm.META_LAST_PRUNE) is not None
+    conn.close()
+
+
+def test_object_sizes_are_reported(db: Path) -> None:
+    payload = jm.report(db)
+    objects = payload["objects"]
+    if objects is None:                       # a SQLite build without dbstat
+        pytest.skip("dbstat unavailable in this build")
+    owners = {row["owner"] for row in objects}
+    assert "signal_log" in owners
+    assert all(row["bytes"] > 0 for row in objects)
+
+
+def test_vacuum_fires_when_a_tenth_of_the_table_was_deleted(db: Path) -> None:
+    """The freelist is the wrong signal on its own.
+
+    Measured on a 120k-row synthetic journal: deleting 25% of the rows raised the
+    freelist by 24 pages (0.5%) because a page keeps most of its rows, and a VACUUM
+    then shrank the file by 27.8%. So a run that removed a tenth of the table asks
+    for the rewrite itself.
+    """
+    conn = journal.connect(db)
+    for i in range(40):
+        _signal(conn, ts=_now() - 200 * DAY, symbol=f"D{i:03d}IRT")
+    for i in range(40):
+        _signal(conn, ts=_now() - 2 * DAY, symbol=f"Y{i:03d}IRT")
+    conn.commit()
+    conn.close()
+
+    payload = jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="full")
+
+    assert payload["deleted"]["signal_log_unresolved"] == 40
+    assert payload["deleted_pct"] == pytest.approx(50.0)
+    assert payload["vacuum"]["ran"] is True, payload["vacuum"].get("reason")
+
+
+def test_full_vacuum_is_gated_by_free_pages(db: Path) -> None:
+    conn = journal.connect(db)
+    conn.commit()
+    conn.close()
+
+    verdict = jm.vacuum(db, "full", deleted_pct=0.0)
+
+    assert verdict["ran"] is False
+    assert "skipped" in verdict["reason"]
+
+
+def test_incremental_vacuum_is_a_noop_without_auto_vacuum(db: Path) -> None:
+    verdict = jm.vacuum(db, "incremental")
+    assert verdict["ran"] is False
+    assert verdict["auto_vacuum"] == 0
+    assert "auto_vacuum=0" in verdict["reason"]
+
+
+def test_forced_full_vacuum_runs_and_records_itself(db: Path) -> None:
+    conn = journal.connect(db)
+    for i in range(50):
+        _signal(conn, ts=_now() - 200 * DAY, symbol=f"S{i:03d}IRT")
+    conn.commit()
+    conn.close()
+    jm.prune(db, max_age_days=90, audit_days=None, vacuum_mode="none")
+
+    verdict = jm.vacuum(db, "full", force=True)
+
+    assert verdict["ran"] is True
+    assert verdict["bytes_after"] <= verdict["bytes_before"]
+    conn = journal.connect(db)
+    assert jm._get_meta(conn, jm.META_LAST_VACUUM) is not None
+    conn.close()
+    # ... and the weekly gate now refuses a second unforced run.
+    again = jm.vacuum(db, "full", deleted_pct=50.0)
+    assert again["ran"] is False
+    assert "last full vacuum" in again["reason"]
+
+
+def test_resolve_db_prefers_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("NBX_JOURNAL_DB", str(tmp_path / "from-env.db"))
+    assert jm.resolve_db(None) == tmp_path / "from-env.db"
+    assert jm.resolve_db(tmp_path / "explicit.db") == tmp_path / "explicit.db"
+
+
+def test_cli_report_exit_zero_and_missing_db_is_a_message(tmp_path: Path,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "journal.db"
+    conn = journal.connect(path)
+    conn.close()
+    assert jm.main(["report", "--db", str(path)]) == 0
+    assert "signal_log" in capsys.readouterr().out
+
+    assert jm.main(["report", "--db", str(tmp_path / "nope.db")]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+def test_cli_prune_json_roundtrip(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 200 * DAY)
+    conn.commit()
+    conn.close()
+
+    assert jm.main(["prune", "--db", str(db), "--json"]) == 0
+
+    import json
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["deleted"]["signal_log_unresolved"] == 1

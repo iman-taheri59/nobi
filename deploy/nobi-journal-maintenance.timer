@@ -1,0 +1,32 @@
+# /etc/systemd/system/nobi-journal-maintenance.timer
+#
+# Daily at 02:50 in the machine's local timezone — ten minutes after the state
+# backup's 02:40 slot, which takes ~22 s, so the two never touch the same file at
+# the same time. Measured on the live box (2026-12-27): that host runs UTC.
+#
+# Persistent=true: if the box is down at 02:50 the run happens when it comes back.
+# A maintenance job that only runs when the machine happens to be up is how a
+# 450 MB journal becomes a 4 GB one.
+#
+# Install:  sudo cp deploy/nobi-journal-maintenance.timer /etc/systemd/system/
+#           sudo systemctl daemon-reload
+#           sudo systemctl enable --now nobi-journal-maintenance.timer
+# Check:    systemctl list-timers --all | grep nobi-journal-maintenance
+#           sudo systemctl start nobi-journal-maintenance.service   # run it once, now
+#           journalctl -u nobi-journal-maintenance -n 40 --no-pager
+#
+# No RandomizedDelaySec: the slot is chosen relative to the backup run, and spreading
+# it by minutes would sometimes put it before the snapshot instead of after.
+
+[Unit]
+Description=nobiTrader journal maintenance, daily at 02:50 (prune + gated VACUUM)
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+
+[Timer]
+OnCalendar=*-*-* 02:50:00
+AccuracySec=1min
+Persistent=true
+Unit=nobi-journal-maintenance.service
+
+[Install]
+WantedBy=timers.target

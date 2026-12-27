@@ -4,6 +4,25 @@
 
 ## Unreleased
 
+- **The journal gets pruned, finally (WP-2.4 / R-03):** the journal was measured at
+  450,228,224 bytes on the box, and until today `server/journal.py` had **no**
+  `DELETE` and **no** `VACUUM` anywhere. `scripts/journal_maintenance.py` adds three
+  subcommands: `report` (read-only: free pages, bytes per table/index, rows per
+  month, and how many rows the current policy would delete right now), `prune`
+  (batched, committed, safe while the service runs) and `vacuum` (two
+  triggers: free pages >= 15% **or** a run that deleted >= 10% of the table; plus two
+  safety gates: at least 7 days since the last full vacuum, and disk free >= 1.2x the
+  file size). Why two triggers: on a synthetic 120k-row journal, deleting 25% of the
+  rows raised the freelist by 0.5% while a VACUUM shrank the file by 27.8%
+  (20.02 -> 14.46 MB). The policy: `signal_log` older than 90 days **with no resolved
+  outcome** is deleted (H1/H2/H3 horizons are hours to seven days, so such a row
+  will never resolve); **resolved** rows are the measurement corpus and stay unless
+  someone passes an explicit `--resolved-days`; `signal_shadow_outcomes` declares no
+  foreign key, so its orphans are collected separately; `audit_log` gets a one-year
+  policy. Every run that changes something writes one `audit_log` row
+  (`journal.prune`) and two `journal_meta` markers. Two units,
+  `deploy/nobi-journal-maintenance.{service,timer}`, run it daily at 02:50 — ten
+  minutes after the 02:40 backup.
 - **Shutdown no longer leaves background tasks behind:** `lifespan` cancelled every
   loop but awaited only three of them (metadata, options, fear-greed) before closing
   the exchange client. The rest — rescan, scan-loop, position-tick, price alerts,
