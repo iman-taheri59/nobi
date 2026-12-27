@@ -20,6 +20,14 @@
   run, and only ever deletes files it named itself
   (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`) — an operator's hand copy is never
   touched. `NBX_BACKUP_DIR` sets the deployment's default path.
+- **A failed backup is visible without Telegram:** every run — success or failure —
+  atomically writes `backup-state.json` next to the archives, and three places read
+  it: `GET /api/health` (a `backup` block: `ok`/`failed`/`stale`/`missing` plus age
+  and size), a `backup` row in `scripts/check_deploy.py`, and a new
+  `state_backup.py status` subcommand (exit 1 when the last run failed). The reason:
+  the first version's only failure channel was a Telegram bot that does not exist
+  yet, and a backup that can fail silently is R‑12 in a different coat. `missing` is
+  a signal too — no timer, or the timer never ran.
 - **Verified on the box (2026-12-27):** the timer was installed and one real run
   produced a **73 MB** archive from a 430 MB journal (5.9×), `verified=3db`, in
   22 s with a 525 MB peak RSS. Retention saw 65 archives, kept 10 (7 daily +

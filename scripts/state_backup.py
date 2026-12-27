@@ -37,6 +37,12 @@ DEFAULT_BACKUP_DIR = Path(os.getenv("NBX_BACKUP_DIR") or "backups")
 
 #: Only files this script wrote are ever deleted by retention.
 ARCHIVE_GLOB = "nobitrader-state-*.zip"
+
+#: The last run's outcome, next to the archives. It exists so that a failure is
+#: visible even with no Telegram configured: `/api/health` reads this file and
+#: reports `ok` / `failed` / `stale` / `missing`. A backup job whose only failure
+#: channel is a bot token nobody has created yet is R-12 all over again.
+STATUS_NAME = "backup-state.json"
 _ARCHIVE_RE = re.compile(r"^nobitrader-state-(\d{8}T\d{6}Z)\.zip$")
 
 
@@ -130,6 +136,43 @@ def _safe_member(archive: zipfile.ZipFile, name: str, destination: Path) -> Path
     with archive.open(name) as source, target.open("wb") as sink:
         shutil.copyfileobj(source, sink)
     return target
+
+
+def write_status(output: Path, payload: dict[str, object]) -> Path:
+    """Record the outcome of one run, atomically, next to the archives.
+
+    Written on success *and* on failure. `age` is the whole point: a job that
+    stopped running (timer disabled, unit masked, clock wrong) leaves the last
+    successes behind, and only a timestamp can tell "fine" from "stopped three
+    days ago".
+    """
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = output / STATUS_NAME
+    record = {"at": datetime.now(UTC).isoformat(), "host": socket.gethostname(), **payload}
+    fd, raw_partial = tempfile.mkstemp(prefix=".backup-state-", dir=output)
+    partial = Path(raw_partial)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, default=str)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        partial.chmod(0o644)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
+
+
+def read_status(output: Path) -> dict[str, object] | None:
+    """The last recorded run, or None. Never raises on a half-written file."""
+    target = Path(output) / STATUS_NAME
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def verify_archive(archive_path: Path) -> dict[str, object]:
@@ -419,6 +462,11 @@ def _daily_backup(args: argparse.Namespace) -> int:
     except Exception as exc:                       # one bad night must not stop the timer
         message = f"❌ nobi backup FAILED: {type(exc).__name__}: {exc}"
         alert = _alert(message) if args.notify else {"sent": False, "reason": "not-requested"}
+        # A failed status write must not mask the real error.
+        with contextlib.suppress(OSError):
+            write_status(args.output, {"ok": False,
+                                       "error": f"{type(exc).__name__}: {exc}",
+                                       "alert": alert})
         if args.json:
             print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}",
                               "alert": alert}, ensure_ascii=False))
@@ -426,6 +474,18 @@ def _daily_backup(args: argparse.Namespace) -> int:
             print(message, file=sys.stderr)
         return 1
 
+    pruned_block = result.get("prune")
+    kept_names = pruned_block.get("kept") if isinstance(pruned_block, dict) else None
+    gone_names = pruned_block.get("deleted") if isinstance(pruned_block, dict) else None
+    write_status(args.output, {
+        "ok": True,
+        "archive": Path(str(result["archive"])).name,
+        "bytes": result.get("bytes"),
+        "verified": bool(isinstance(result.get("verify"), dict)),
+        "pruned": len(gone_names or []),
+        "kept": len(kept_names or []),
+        "alert": result.get("alert"),
+    })
     if args.json:
         print(json.dumps(result, ensure_ascii=False, default=str))
     else:
@@ -460,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
     backup.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     verify_cmd = sub.add_parser("verify", help="check an archive without touching live data")
     verify_cmd.add_argument("archive", type=Path)
+    status_cmd = sub.add_parser("status", help="print the last run's outcome")
+    status_cmd.add_argument("--output", type=Path, default=DEFAULT_BACKUP_DIR)
     prune_cmd = sub.add_parser("prune", help="apply the retention policy only")
     prune_cmd.add_argument("--output", type=Path, default=DEFAULT_BACKUP_DIR)
     prune_cmd.add_argument("--keep-daily", type=int, default=7)
@@ -483,6 +545,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"verify failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         return 0
+    if args.command == "status":
+        payload = read_status(args.output)
+        if payload is None:
+            print(f"no run recorded in {args.output / STATUS_NAME}", file=sys.stderr)
+            return 1
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+        return 0 if payload.get("ok") else 1
     if args.command == "prune":
         print(json.dumps(prune(args.output, keep_daily=args.keep_daily,
                                keep_weekly=args.keep_weekly), ensure_ascii=False, default=str))

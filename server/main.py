@@ -44,6 +44,7 @@ import _env  # noqa: F401 — must precede every module that reads os.environ
 import adaptive
 import auth
 import auth_api
+import backup_state
 import build_info
 import coin_metadata
 import devsuite
@@ -1296,6 +1297,14 @@ async def cache_stats():
     return CANDLE_CACHE.stats() | {"ok": True, "security": {"auth_mode": auth_mode()}}
 
 
+def _backup_snapshot() -> dict[str, Any]:
+    """Never let a status file break the health endpoint a monitor depends on."""
+    try:
+        return backup_state.view()
+    except Exception as exc:                      # pragma: no cover - defensive
+        return {"state": "unreadable", "detail": type(exc).__name__}
+
+
 @app.get("/api/health")
 async def health():
     """Liveness of *this* service, independent of Nobitex availability.
@@ -1342,6 +1351,11 @@ async def health():
         # fine. Both blocks are read from the process and the filesystem.
         "process": _process_snapshot(),
         "disk": _disk_snapshot(),
+        # WP-1.5: the daily state backup writes backup-state.json on every run,
+        # success or failure. Reported here because the job's only other failure
+        # channel is Telegram — and a backup whose alerts need a bot nobody has
+        # created yet can fail silently. `missing` means no timer ran at all.
+        "backup": _backup_snapshot(),
     }
 
 

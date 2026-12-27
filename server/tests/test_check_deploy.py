@@ -22,6 +22,7 @@ _spec = importlib.util.spec_from_file_location("check_deploy", ROOT / "scripts" 
 assert _spec and _spec.loader
 check_deploy = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_deploy)
+cd = check_deploy
 
 
 @pytest.mark.parametrize(("addr", "kind"), [
@@ -272,3 +273,66 @@ def test_the_unreadable_note_is_suppressed_when_the_values_were_passed(monkeypat
     note = check_deploy._unreadable_note()
     assert note and "unreadable by this user" in note[0]
     assert any("/etc/nobi/nobi.env" in line for line in note)
+
+
+# --------------------------------------------------------------------------- #
+# WP-1.5 — the daily state backup is part of "is this deployment ready?"
+# --------------------------------------------------------------------------- #
+def _backup_status(directory, **payload):
+    import json
+    from datetime import UTC, datetime
+
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "backup-state.json"
+    body = {"at": datetime.now(UTC).isoformat(), "ok": True, "archive": "a.zip",
+            "bytes": 1024, "verified": True, **payload}
+    target.write_text(json.dumps(body), encoding="utf-8")
+    return target
+
+
+def test_a_fresh_verified_backup_is_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBX_BACKUP_DIR", str(tmp_path))
+    _backup_status(tmp_path)
+    row = cd.check_backup()
+    assert row["status"] == "ok"
+    assert "verified=True" in row["detail"]
+
+
+def test_no_recorded_run_fails_with_the_install_hint(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBX_BACKUP_DIR", str(tmp_path))
+    row = cd.check_backup()
+    assert row["status"] == "fail"
+    assert "unprotected" in row["detail"]
+    assert "nobi-state-backup.timer" in row["hint"]
+
+
+def test_a_failed_run_is_reported_with_the_command_to_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBX_BACKUP_DIR", str(tmp_path))
+    _backup_status(tmp_path, ok=False, error="ValueError: missing or empty")
+    row = cd.check_backup()
+    assert row["status"] == "fail"
+    assert "missing or empty" in row["detail"]
+    assert "journalctl -u nobi-state-backup" in row["hint"]
+
+
+def test_a_stale_record_fails_because_a_silent_job_is_the_old_bug(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("NBX_BACKUP_DIR", str(tmp_path))
+    old = (datetime.now(UTC) - timedelta(days=4)).isoformat()
+    _backup_status(tmp_path, at=old)
+    row = cd.check_backup()
+    assert row["status"] == "fail"
+    assert "s ago" in row["detail"]
+
+
+def test_a_corrupt_record_is_an_error_not_a_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBX_BACKUP_DIR", str(tmp_path))
+    (tmp_path / "backup-state.json").write_text("{", encoding="utf-8")
+    row = cd.check_backup()
+    assert row["status"] == "error"
+    assert "backup-state.json" in row["hint"]
+
+
+def test_the_backup_check_is_part_of_the_preflight():
+    assert cd.check_backup in cd.CHECKS

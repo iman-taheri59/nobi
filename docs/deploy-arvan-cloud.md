@@ -787,6 +787,38 @@ journalctl -u nobi-state-backup -n 40 --no-pager
 - اگر اوج حافظه با رشد ژورنال بالا رفت (`MemoryMax` روی این یونیت عمداً ست نشده)،
   اول راه‌حل WP‑2.4 است: هرس `signal_log` قدیمی و `VACUUM` هفتگی.
 
+**هشدار تلگرام: راه‌اندازی ربات (۵ دقیقه، بدون تغییر کد)**
+
+اگر `NBX_TELEGRAM_TOKEN` و `NBX_TELEGRAM_CHAT_ID` ست نشده باشند، بکاپ انجام می‌شود
+ولی شکستش جایی جز journal نمی‌رود (`alert: not-configured`). برای فعال‌کردن:
+
+```bash
+# ۱) در تلگرام به @BotFather پیام دهید: /newbot → نام و username → توکن را بگیرید
+# ۲) یک پیام به ربات تازه بفرستید، سپس chat id را از پاسخ getUpdates بردارید:
+curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates" | grep -o '"chat":{"id":[-0-9]*'
+# ۳) هر دو را در /etc/nobi/nobi.env بگذارید:
+#      NBX_TELEGRAM_TOKEN=123456:ABC...
+#      NBX_TELEGRAM_CHAT_ID=123456789
+# ۴) اجرای آزمایشی (بدون ساخت آرشیو، عمداً شکست‌خورده):
+sudo /opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py backup \
+  --output /srv/nobi-data/backup --journal /nope.db --auth /nope.db --live /nope.db --json
+#    باید exit=1 بدهد و یک پیام «❌ nobi backup FAILED» در تلگرام برسد،
+#    و در همان پوشه backup-state.json با "ok": false نوشته شود.
+```
+
+نکته: یونیت هر اجرا `EnvironmentFile=/etc/nobi/nobi.env` را دوباره می‌خواند، پس
+افزودن این دو کلید **نیازی به restart یا daemon-reload ندارد**؛ اجرای بعدی تایمر
+خودش هشدار را می‌فرستد.
+
+**و اگر ربات نداشته باشید، شکست پنهان نمی‌ماند:** هر اجرا (موفق یا ناموفق) یک
+`backup-state.json` در همان پوشهٔ بکاپ می‌نویسد، و سه جا آن را می‌خوانند:
+
+| جا | چه می‌گوید |
+|---|---|
+| `GET /api/health` → `backup` | `ok` / `failed` / `stale` (بیش از ۳۶ ساعت) / `missing` (تایمر اجرا نشده) + نام آرشیو، حجم، تأیید، سن |
+| `python scripts/check_deploy.py` | ردیف `backup`: اگر ضبطی نباشد یا کهنه/شکست‌خورده باشد، `fail` با دستور رفع |
+| `state_backup.py status --output /srv/nobi-data/backup` | خروجی JSON آخرین اجرا؛ کد خروج ۱ اگر شکست خورده باشد (برای مانیتور) |
+
 بررسی دستی یک آرشیو بدون دست‌زدن به دادهٔ زنده:
 
 ```bash
