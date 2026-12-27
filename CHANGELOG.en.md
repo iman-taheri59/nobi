@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+- **Shutdown no longer leaves background tasks behind:** `lifespan` cancelled every
+  loop but awaited only three of them (metadata, options, fear-greed) before closing
+  the exchange client. The rest — rescan, scan-loop, position-tick, price alerts,
+  digest, drift schedule, auto-exec, auto-approve, market-stream — stayed
+  cancelled-but-unawaited, took their next turn after `client.aclose()`
+  (`code=CLOSED GET /market/stats`) and, in a test client whose loop is torn down at
+  once, surfaced as `RuntimeError: Event loop is closed` during teardown — which is
+  what turned the `python` check on `main` red right after #147 merged. Shutdown now
+  does `asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_S)` (10 s ceiling), every task is
+  named (`nobi:<loop>`), and a loop that ignores cancellation is named in the log
+  instead of holding a restart hostage.
 - **A daily backup that is verified and pruned (R‑12):** `scripts/state_backup.py`
   existed and the guide told operators to run it by hand — nobody runs a thing
   daily by hand, and the journal has passed 400 MB. Two units ship:

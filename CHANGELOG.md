@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+- **خاموشی دیگر هیچ تسکی را جا نمی‌گذارد:** `lifespan` همهٔ حلقه‌های پس‌زمینه را
+  cancel می‌کرد ولی فقط سه‌تا را `await` می‌کرد (متادیتا، options، fear-greed) و بعد
+  کلاینت صرافی را می‌بست. بقیه (rescan، scan-loop، position-tick، price-alerts،
+  digest، drift، auto-exec، auto-approve، market-stream) cancel‌شدهٔ‌بی‌منتظر
+  می‌ماندند، بعد از `client.aclose()` نوبت می‌گرفتند (`code=CLOSED GET /market/stats`)
+  و در تست‌کلاینتی که loop را فوراً می‌بندد به `RuntimeError: Event loop is closed`
+  در teardown تبدیل می‌شد — همان چیزی که چک `python` روی `main` را بعد از مرج #147
+  قرمز کرد. حالا `asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_S)` همه را (با سقف ۱۰
+  ثانیه) منتظر می‌ماند، هر تسک نام دارد (`nobi:<loop>`) و تسکی که cancel را نادیده
+  بگیرد در لاگ نام‌برده می‌شود به‌جای اینکه ری‌استارت را گروگان بگیرد.
 - **بکاپ روزانه، تأییدشده، با نگه‌داشت (R‑12):** `scripts/state_backup.py` در
   مخزن بود و راهنما می‌گفت دستی اجرا کنید — کسی هر روز دستی چیزی اجرا نمی‌کند و
   ژورنال از ۴۰۰ مگابایت گذشته است. دو یونیت `deploy/nobi-state-backup.service` و
