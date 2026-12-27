@@ -33,9 +33,19 @@ from typing import Any
 MODES = ("off", "paper")
 DEFAULT = "off"
 
-#: Hard ceiling on plan age for unattended approval. The page polls every two
-#: minutes, so five minutes already means two missed polls — the same boundary
-#: the browser lock uses (``QUEUE_SCAN_MAX_AGE_S``), enforced here too.
+#: 3.3.1 — *floor* of the scan-age ceiling, not the ceiling itself.
+#:
+#: It is a hard limit only for an installation whose cache is refreshed by an
+#: open dashboard (`/api/signals`, `SIGNALS_TTL_S=90`): five minutes there means
+#: two missed polls. It is **not** a valid limit for the unattended loop, whose
+#: only refresher is the bar-aligned scan loop: with the documented
+#: `NBX_SCAN_LOOP_S=300` on a `15m` scan the effective cadence is 900 s, so a
+#: 300 s ceiling refused 63 % of every cycle in production (3 996 `scan-too-old`
+#: out of 6 344 refusals in 24 h on capoy.ir).
+#:
+#: `main.scan_age_ceiling()` now derives the effective ceiling from the cadence
+#: (`max(start value, one scan period + grace + slack)`); this constant stays as
+#: the documented minimum so the two numbers cannot drift apart silently.
 MAX_SCAN_AGE_CEILING_S = 300.0
 
 

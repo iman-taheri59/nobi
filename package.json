@@ -38,7 +38,9 @@
     "test:review-phase11": "node scripts/test_review_phase11.cjs",
     "test:review-phase12": "node scripts/test_review_phase12.cjs",
     "test:review-phase13": "node scripts/test_review_phase13.cjs",
-    "test:review-phase13-integration": "node scripts/test_review_phase13_integration.cjs"
+    "test:review-phase13-integration": "node scripts/test_review_phase13_integration.cjs",
+    "test:risk-latch": "node scripts/test_risk_latch_rows.cjs",
+    "test:ops-visibility": "node scripts/test_ops_visibility.cjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
