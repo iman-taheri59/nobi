@@ -1,0 +1,81 @@
+# /etc/systemd/system/nobi-state-backup.service
+#
+# One run of the daily state backup: snapshot the three SQLite databases through
+# SQLite's online backup API, re-open the archive and verify it, apply retention
+# (7 daily / 4 weekly), and alert Telegram if any of that fails.
+#
+# Install:  sudo cp deploy/nobi-state-backup.service /etc/systemd/system/
+#           sudo cp deploy/nobi-state-backup.timer   /etc/systemd/system/
+#           sudo systemctl daemon-reload
+#           sudo systemctl enable --now nobi-state-backup.timer
+# Check:    systemctl list-timers --all | grep nobi-state-backup
+#           sudo systemctl start nobi-state-backup.service   # run it once, now
+#           journalctl -u nobi-state-backup -n 40 --no-pager
+#
+# Why this exists: `state_backup.py` was in the repository and the guide told
+# operators to run it by hand. Nobody runs a thing daily by hand. The journal had
+# already grown to hundreds of MB, so the single point of failure was a person's
+# memory.
+
+[Unit]
+Description=nobiTrader daily state backup (journal + auth + live execution, verified, with retention)
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+After=local-fs.target
+
+# Deliberately NOT After=/Wants=nobi.service: the backup matters most when the app
+# is down, wedged or being upgraded. It must never be skipped because the thing it
+# protects is unhealthy.
+#
+# And never give up on it: a failed night must not consume a start limit and stop
+# the timer from trying again tomorrow. (Both keys belong to [Unit].)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=nobi
+Group=nobi
+WorkingDirectory=/opt/nobi
+
+# Same secrets file as nobi.service. Contains the two keys the alert needs
+# (NBX_TELEGRAM_TOKEN, NBX_TELEGRAM_CHAT_ID); if they are absent the job still
+# backs up and simply says "alert: not-configured".
+EnvironmentFile=-/etc/nobi/nobi.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# The three paths below are the deployment layout documented in
+# docs/deploy-arvan-cloud.md ("where the state lives"). If this box keeps them
+# somewhere else, these three lines — and nothing else — move with them.
+ExecStart=/opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py backup \
+    --output /srv/nobi-data/backup \
+    --journal /srv/nobi-data/journal.db \
+    --auth /srv/nobi-data/auth.db \
+    --live /srv/nobi-data/live_execution.db \
+    --verify --keep-daily 7 --keep-weekly 4 --notify --json
+
+Nice=10
+IOSchedulingClass=idle
+# A 450 MB journal compresses to a few tens of MB; a run that takes longer than
+# this is not slow, it is stuck, and a stuck job must be killed rather than hold
+# the timer's next slot.
+TimeoutStartSec=30min
+
+# --- hardening (same shape as nobi.service) ------------------------------- #
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The only thing this unit may write: the data directory (which holds both the
+# databases it reads and the backup directory it writes).
+ReadWritePaths=/srv/nobi-data

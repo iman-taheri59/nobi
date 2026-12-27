@@ -4,6 +4,36 @@
 
 ## Unreleased
 
+- **A daily backup that is verified and pruned (R‑12):** `scripts/state_backup.py`
+  existed and the guide told operators to run it by hand — nobody runs a thing
+  daily by hand, and the journal has passed 400 MB. Two units ship:
+  `deploy/nobi-state-backup.service` and `.timer`. It runs at 02:40 local (before
+  the 03:00–04:00 window in which Nobitex recomputes the fee tier), with
+  `Persistent=true` so a run missed while the box was down happens on boot, and
+  it does not depend on `nobi.service`.
+- **The archive is proved, not assumed:** every run re-opens the archive it just
+  wrote, checks each database against the manifest's SHA-256 and size, and runs
+  `PRAGMA integrity_check` on the extracted copy (`verify_archive()` plus a
+  `verify` subcommand). A backup nobody has opened is a hypothesis.
+- **Retention is 7 daily / 4 weekly:** `prune()` is the *union* of the two sets
+  (not two independent deletions), always protects the archive of the current
+  run, and only ever deletes files it named itself
+  (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`) — an operator's hand copy is never
+  touched. `NBX_BACKUP_DIR` sets the deployment's default path.
+- **Telegram alert from the job itself:** failures (or successes, with
+  `--notify-success`) go out through `NBX_TELEGRAM_TOKEN`/`NBX_TELEGRAM_CHAT_ID`
+  using the standard library and *without* importing `server/notify.py` — this
+  job has to run when the app is down. Missing keys are not a failure:
+  `alert: not-configured`.
+- **Machine-readable result:** `backup --json` prints one JSON object with the
+  verification and retention outcome and exits non-zero on failure; the existing
+  plain output (the archive path) is unchanged for `update_arvan.sh`.
+- **Docs and tests:** a new "الف‑۲" section in `docs/deploy-arvan-cloud.md`
+  (install, `systemctl list-timers`, run-it-now, the three stages) and
+  `test_state_backup_job.py` (25 tests: verification, tampering, retention, the
+  alert, exit codes, a real restore from the archive that run wrote, and the unit
+  files themselves).
+
 - **Fees are per-market and configurable:** Nobitex does not charge a flat rate.
   The per-leg fee depends on the quote market (toman/USDT), on maker vs taker,
   and on the 30-day volume tier — and **only the rates** are configurable, not

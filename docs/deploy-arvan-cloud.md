@@ -727,6 +727,57 @@ sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py \
 # پس از موفقیت و بررسی سازگاری، بازگرداندن سرویس مرحلهٔ جداگانه است.
 ```
 
+### الف‑۲) تایمر روزانه: بکاپ تأییدشده با نگه‌داشت ۷ روزانه / ۴ هفتگی
+
+دستور بخش «الف» درست است ولی به حافظهٔ انسان وابسته است. مخزن دو یونیت systemd
+همراه دارد که همان دستور را هر شب اجرا می‌کنند، آرشیو را **دوباره باز و تأیید**
+می‌کنند، سیاست نگه‌داشت را اعمال می‌کنند و در صورت شکست به تلگرام خبر می‌دهند:
+
+```bash
+sudo cp /opt/nobi/deploy/nobi-state-backup.service /etc/systemd/system/
+sudo cp /opt/nobi/deploy/nobi-state-backup.timer   /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now nobi-state-backup.timer
+
+# تأیید نصب و زمان اجرای بعدی:
+systemctl list-timers --all | grep nobi-state-backup
+
+# اجرای فوری (بدون صبر تا ۰۲:۴۰) و دیدن نتیجه:
+sudo systemctl start nobi-state-backup.service
+journalctl -u nobi-state-backup -n 40 --no-pager
+```
+
+هر شب در **۰۲:۴۰** به وقت محلی (پنجرهٔ بازمحاسبهٔ پلهٔ کارمزد نوبیتکس ۰۳:۰۰–۰۴:۰۰
+است و این کار پیش از آن تمام می‌شود). `Persistent=true` یعنی اگر ابرک خاموش بود،
+همان لحظه که بالا آمد اجرا می‌شود — بکاپ روزانه‌ای که فقط وقتی ماشین بالاست اجرا
+شود، دقیقاً بعد از حادثه غایب است.
+
+هر اجرا سه کار می‌کند:
+
+| مرحله | چه چیزی | چرا |
+|---|---|---|
+| `backup` | snapshot سه دیتابیس با backup API خودِ SQLite | کپی خام از فایل در حال نوشتن، خراب است |
+| `--verify` | باز کردن همان آرشیو، تطبیق SHA-256 و اندازهٔ هر فایل، و `PRAGMA integrity_check` روی نسخهٔ استخراج‌شده | آرشیوی که کسی باز نکرده، فرضیه است نه بکاپ |
+| `--keep-daily 7 --keep-weekly 4` | نگه‌داشتن ۷ نمونهٔ روزانه + ۴ نمونهٔ هفتگی (اجتماع دو مجموعه، نه دو حذف مستقل) | رشد بی‌نهایت دیسک؛ DB ژورنال از ۴۰۰ مگابایت گذشته است |
+
+- خروجی هر اجرا با `--json` در journal ثبت می‌شود: نام آرشیو، حجم، نتیجهٔ تأیید
+  (`verified=3db`) و تعداد حذف/نگه‌داشت.
+- **فقط** فایل‌هایی که خودِ اسکریپت ساخته (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`)
+  کاندید حذف‌اند؛ کپی دستی شما هرگز توسط تایمر پاک نمی‌شود.
+- هشدار تلگرام از دو کلید موجود استفاده می‌کند: `NBX_TELEGRAM_TOKEN` و
+  `NBX_TELEGRAM_CHAT_ID`. اگر تنظیم نشده باشند، بکاپ انجام می‌شود و فقط
+  `alert: not-configured` ثبت می‌شود. برای یک پیام در هر شبِ موفق هم
+  `--notify-success` را به `ExecStart` اضافه کنید (پیش‌فرض: فقط شکست).
+- این کار به `nobi.service` وابسته نیست: اگر سرویس خوابیده یا وسط آپدیت باشد،
+  بکاپ باز هم اجرا می‌شود — همان وقتی که بیشترین نیاز هست.
+
+بررسی دستی یک آرشیو بدون دست‌زدن به دادهٔ زنده:
+
+```bash
+sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py \
+  verify /srv/nobi-data/backup/nobitrader-state-<stamp>.zip
+```
+
 ### ب) SQLite سازگار (کپی خام از DB در حال نوشتن ممکن است خراب باشد)
 
 ```bash
@@ -739,11 +790,14 @@ sudo cp /srv/nobi-data/paper_state.json /srv/nobi-data/backup/paper-$(date +%F).
 sudo cp /etc/nobi/nobi.env /srv/nobi-data/backup/nobi-$(date +%F).env
 ```
 
-تایمر روزانه (`sudo crontab -e`):
+اگر عمداً cron می‌خواهید (بدون تأیید آرشیو و بدون هشدار تلگرام):
 
 ```cron
 15 3 * * * /usr/bin/sqlite3 /srv/nobi-data/journal.db ".backup '/srv/nobi-data/backup/journal-$(date +\%F).db'" && /usr/bin/find /srv/nobi-data/backup -name 'journal-*.db' -mtime +14 -delete
 ```
+
+ولی توصیه همان تایمر بخش «الف‑۲» است: آن نسخه علاوه بر snapshot، آرشیو را تأیید
+می‌کند و شکست را اعلام می‌کند.
 
 ### ج) بیرون از ابرک
 
