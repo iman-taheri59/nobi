@@ -20,6 +20,12 @@
   run, and only ever deletes files it named itself
   (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`) — an operator's hand copy is never
   touched. `NBX_BACKUP_DIR` sets the deployment's default path.
+- **Verified on the box (2026-12-27):** the timer was installed and one real run
+  produced a **73 MB** archive from a 430 MB journal (5.9×), `verified=3db`, in
+  22 s with a 525 MB peak RSS. Retention saw 65 archives, kept 10 (7 daily +
+  3 weekly) and deleted 55 ⇒ **2.1 GB freed**; steady state ≈ 730 MB. The host is
+  UTC, so `OnCalendar=02:40` fires at 02:44 UTC (the unit says so and shows how to
+  pin it).
 - **Telegram alert from the job itself:** failures (or successes, with
   `--notify-success`) go out through `NBX_TELEGRAM_TOKEN`/`NBX_TELEGRAM_CHAT_ID`
   using the standard library and *without* importing `server/notify.py` — this

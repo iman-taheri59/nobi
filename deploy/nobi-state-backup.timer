@@ -1,7 +1,12 @@
 # /etc/systemd/system/nobi-state-backup.timer
 #
-# Daily at 02:40 in the machine's local timezone (Asia/Tehran on the documented
-# host). That time is chosen against two neighbours:
+# Daily at 02:40 in the machine's local timezone. Measured on the live box
+# (2026-12-27): that host runs **UTC**, so the slot lands at 02:44 UTC after the
+# randomized delay — 06:10 Tehran, well clear of the 03:00-04:00 Tehran tier window
+# anyway. A run costs ~22 s wall and ~525 MB RSS, so the slot is about tidiness
+# rather than contention; if you want it pinned regardless of host timezone, replace
+# the OnCalendar line with `OnCalendar=*-*-* 02:40:00 Asia/Tehran` (systemd >= 240).
+# That time is chosen against two neighbours:
 #
 #   * Nobitex recomputes the volume tier between 03:00 and 04:00 — a backup is
 #     read-only, but the fee/tier window is when the operator is most likely to be
