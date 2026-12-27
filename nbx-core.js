@@ -1424,6 +1424,10 @@
    * 5. Standalone Walk-Forward Backtest & Grid Engine (ADR-0009)
    * --------------------------------------------------------- */
   NBX.Backtest = {
+    /** The per-leg fee a run uses when it names no `fee_pct` — one number, one
+     *  home (see PAPER_FEE_PCT above). Exposed so a caller or a test can derive
+     *  the cost model instead of repeating a literal that goes stale. */
+    FEE_PCT: PAPER_FEE_PCT,
     runWindow(candles, symbol, tf, cfg) {
       const initEq = +(cfg.initial_equity || cfg.equity || 50000);
       let equity;

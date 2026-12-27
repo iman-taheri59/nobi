@@ -37,7 +37,10 @@ for(const file of ['index.html'])for(const lang of ['fa','en']){
    const cfg={initial_equity:50000,risk_pct:0.5,atr_stop_k:2,slippage_bps:slip,_signals:signals};
    const result=runWindow.call(engine,data,'XUSDT','1h',cfg),t=result.sample_trades[0];
    eq(result.trades,1);eq(t.reason,'eod');near(t.entry,100*(1+slip/10000),1e-8);near(t.exit,100*(1-slip/10000),1e-8);
-   const qty=250/3,pnl=qty*(t.exit*(1-0.002)-t.entry*(1+0.002));
+   // The fee is the engine's own default, not a literal: it moved from 0.2 % to
+   // Nobitex's USDT base-tier 0.13 % and this line was the last place that still
+   // said 0.002.
+   const FEE=w.NBX.Backtest.FEE_PCT,qty=250/3,pnl=qty*(t.exit*(1-FEE)-t.entry*(1+FEE));
    near(t.pnl,pnl);near(result.final_equity,50000+pnl);eq(result.final_equity,result.equity_curve.at(-1)[1]);
    eq(result.max_drawdown,+((50000-result.final_equity)/50000*100).toFixed(1));
    eq(Date.parse(t.entry_t),data[61].t*1000);eq(Date.parse(t.exit_t),data.at(-1).t*1000);
