@@ -486,6 +486,12 @@ async def _drift_schedule_loop() -> None:
         await asyncio.sleep(60)
 
 
+#: How long shutdown waits for background loops to acknowledge cancellation.
+#: They poll on 1-30 s timeouts, so this is generous for a clean stop and short
+#: enough that a wedged loop cannot hold a restart hostage.
+SHUTDOWN_GRACE_S = 10.0
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Any ERROR/FATAL record from any logger now also lands in the error log,
@@ -520,7 +526,8 @@ async def lifespan(_app: FastAPI):
                     source=f"task.{name}", exc=exc, message=f"background task '{name}' crashed"
                 )
 
-        return asyncio.create_task(runner())
+        # Named, because shutdown has to be able to say *which* loop refused to stop.
+        return asyncio.create_task(runner(), name=f"nobi:{name}")
 
     # Market-wide socket channels are worth having even with no position open:
     # `public:market-stats-all` keeps the board and the closed-market gate
@@ -568,8 +575,21 @@ async def lifespan(_app: FastAPI):
     finally:
         for t in tasks:
             t.cancel()
-        # Finish metadata, options, and F&G workers before their clients close.
-        await asyncio.gather(tasks[0], fng_task, options_task, return_exceptions=True)
+        # Await **every** task, not just the three whose clients are closed next.
+        # A cancelled task that nobody awaits keeps running until the event loop
+        # gives it a turn — after `client.aclose()` (so it logs through a closed
+        # client: "code=CLOSED GET /market/stats") and, in a test client whose
+        # loop is torn down immediately, after the loop is gone ("RuntimeError:
+        # Event loop is closed" at teardown, which is how this was found).
+        #
+        # Bounded: a loop that swallows CancelledError must delay shutdown by
+        # seconds and be named in the log, never hang the service.
+        _, stubborn = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_S)
+        if stubborn:
+            log.warning(
+                "shutdown: %d background task(s) ignored cancellation: %s",
+                len(stubborn), ", ".join(sorted(str(task.get_name()) for task in stubborn)),
+            )
         await FA_ENGINE.close()
         await STREAM_EXECUTOR.close()
         await client.aclose()
