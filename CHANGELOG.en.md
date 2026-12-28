@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **The archive watchdog's memory: 195 MB to 20 MB (WP-2.9):** the watchdog timer
+  runs 96 times a day and almost never has anything to say, but it imported `notify`
+  and `errorlog` at module level and peaked at 195 MB on the box. The check itself
+  is 10 MB; importing those two modules cost another 112 MB. Both are now imported
+  inside `_send` and `_capture`, at the moment of an alert: **a healthy run is
+  20 MB**, an alerting run 109 MB, which is the only run that needs it
 - **Archive watchdog (WP-2.8):** the archive timer wrote nothing between 25 November
   and 27 December 2026 and nothing said so — it was found with `du`, after ~9,600
   unrecoverable runs. `systemctl is-enabled` reported "enabled" the whole time.

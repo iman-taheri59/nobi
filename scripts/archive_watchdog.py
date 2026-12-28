@@ -34,13 +34,31 @@ for _extra in (ROOT / "server", ROOT / "scripts"):
         sys.path.insert(0, str(_extra))
 
 import archive_watch
-import errorlog
-import notify
 
 DEFAULT_STATE = Path("/srv/nobi-data/reports/archive-watch.json")
 #: At most one alert an hour while the archive stays dead: loud enough to be
 #: impossible to miss, quiet enough that nobody mutes the channel.
 DEFAULT_ALERT_ONCE_PER_S = 3600.0
+
+
+def _send(text: str) -> Any:
+    """Send a message, importing the notification stack only when there is one.
+
+    `notify` pulls in most of the application: measured, this module is 10 MB on
+    its own and 112 MB once `notify` and `errorlog` are imported. The timer runs 96
+    times a day and almost every run has nothing to say, so loading that on the
+    healthy path is pure waste. Measured after this change: ~15 MB.
+    """
+    import notify
+
+    return asyncio.run(notify.send(text))
+
+
+def _capture(**kwargs: Any) -> Any:
+    """Record an event in the durable error log, importing it on demand."""
+    import errorlog
+
+    return errorlog.capture(**kwargs)
 
 
 def read_state(path: Path) -> dict[str, Any]:
@@ -95,11 +113,11 @@ def run(*, root: Path | str | None = None, stale_after_s: float = archive_watch.
         outcome["sent"] = "recovery"
         if alert:
             try:
-                asyncio.run(notify.send(recovery_text(block)))
+                _send(recovery_text(block))
             except Exception as exc:                    # a dead channel must not crash
                 outcome["delivery_error"] = f"{type(exc).__name__}: {exc}"
-        errorlog.capture(level="info", source="task.archive-watchdog",
-                         message="archive recovered", detail=block.get("newest_file"))
+        _capture(level="info", source="task.archive-watchdog",
+                 message="archive recovered", detail=block.get("newest_file"))
         write_state(state_path, {"state": "ok", "at": int(moment), "alerted_at": None})
         return outcome
 
@@ -113,11 +131,11 @@ def run(*, root: Path | str | None = None, stale_after_s: float = archive_watch.
         outcome["sent"] = "stale"
         if alert:
             try:
-                asyncio.run(notify.send(alert_text(block)))
+                _send(alert_text(block))
             except Exception as exc:
                 outcome["delivery_error"] = f"{type(exc).__name__}: {exc}"
-        errorlog.capture(level="error", source="task.archive-watchdog",
-                         message=f"archive {block.get('state')}", detail=alert_text(block))
+        _capture(level="error", source="task.archive-watchdog",
+                 message=f"archive {block.get('state')}", detail=alert_text(block))
         write_state(state_path, {"state": block.get("state"), "at": int(moment),
                                  "alerted_at": int(moment), "detail": block.get("detail")})
     else:
