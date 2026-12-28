@@ -15,6 +15,16 @@
   now lives in `signal_cycles.SCHEMA`. Deletes also use keyset pagination
   (`AND s.id > ?`) instead of restarting from the top of the table every batch, and
   progress is logged to stderr every 15 s so a long run stops looking hung.
+- **A locked journal now retries instead of losing a bar (WP-2.7):** on 2026-12-28 a
+  maintenance run kept each batch transaction open for ~2 minutes (a missing
+  foreign-key index, fixed in #155). The app waited 10 s, gave up, and logged only a
+  warning — `13:00:30 scheduled scan failed: database is locked` — and the 15m bar at
+  13:00 never reached the journal. Three changes: (1) `journal.connect` waits 30 s
+  instead of 10, (2) `retry_locked` retries three times with 0.5/1/2 s backoff, only
+  for lock errors, around `journal_scan`, `journal_resolve`, `signal_drift.run_due`
+  and `_scan_loop_tick` — anything else propagates immediately and `CancelledError`
+  is never delayed, (3) the maintenance unit's `--batch` drops from 2000 to 500, so
+  the ceiling on how long one statement can block the writer is four times shorter
 - **Two-tier prune: dead rows and never-scored rows (WP-2.5):** the old policy only
   knew age and "has an outcome", so it kept two populations forever: (1) 110,552 rows
   the system itself froze with a `void_reason` (`mark_orphaned`/`mark_void`) and
