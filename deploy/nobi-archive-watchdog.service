@@ -1,0 +1,71 @@
+# /etc/systemd/system/nobi-archive-watchdog.service
+#
+# The archive writes two files every five minutes. On 24 November 2026 it stopped
+# and nothing said so; the gap was found a month later with `du`, by which time
+# 9,600 runs of point-in-time order book were unrecoverable. A timer that exists is
+# not a timer that runs — only the filesystem knows, so this reads the filesystem.
+#
+# Install:  sudo cp deploy/nobi-archive-watchdog.service /etc/systemd/system/
+#           sudo cp deploy/nobi-archive-watchdog.timer   /etc/systemd/system/
+#           sudo systemctl daemon-reload
+#           sudo systemctl enable --now nobi-archive-watchdog.timer
+# Check:    systemctl list-timers --all | grep nobi-archive-watchdog
+#           sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/archive_watchdog.py --json
+#           sudo systemctl start nobi-archive-watchdog.service
+#
+# Exit code: 0 when the archive is fresh, 1 when it is stale/missing/unreadable. A
+# non-zero exit is deliberate — `systemctl status` and anything watching it should
+# agree with the message that was sent, instead of the unit looking green while the
+# archive is dead.
+#
+# Alerts are throttled in the state file (one an hour by default), so a long outage
+# does not turn into a Telegram flood that somebody mutes.
+
+[Unit]
+Description=nobiTrader archive watchdog (alerts when the market archive stops growing)
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+After=local-fs.target
+# A failed check must never be silenced by a start limit: the whole point is that
+# this unit speaks when something is broken.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=nobi
+Group=nobi
+WorkingDirectory=/opt/nobi
+
+EnvironmentFile=-/etc/nobi/nobi.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/nobi/.venv/bin/python /opt/nobi/scripts/archive_watchdog.py \
+    --root /srv/nobi-data/archive \
+    --stale-after 1800 \
+    --alert-once-per 3600 \
+    --state /srv/nobi-data/reports/archive-watch.json \
+    --json
+
+Nice=10
+IOSchedulingClass=idle
+# One stat() per file; anything near this limit is a hung filesystem, not a check.
+TimeoutStartSec=2min
+
+# --- hardening (same shape as nobi.service) ------------------------------- #
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The state file lives under /srv/nobi-data/reports.
+ReadWritePaths=/srv/nobi-data

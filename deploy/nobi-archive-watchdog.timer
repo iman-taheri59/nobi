@@ -1,0 +1,30 @@
+# /etc/systemd/system/nobi-archive-watchdog.timer
+#
+# Every fifteen minutes: three archive runs' worth of patience on top of the
+# thirty-minute staleness limit, so a single missed run or one slow disk never
+# alerts while a dead timer is caught within the hour.
+#
+# Not daily. A daily check against a five-minute writer is blind for up to
+# twenty-four hours, which is twenty-three hours and fifty-five minutes longer
+# than the archive itself notices anything.
+#
+# Persistent=false on purpose: a catch-up run after downtime would alert about a
+# gap that has already been reported by the next regular run, and the state file
+# would have to be believed over the clock.
+#
+# Install:  sudo cp deploy/nobi-archive-watchdog.timer /etc/systemd/system/
+#           sudo systemctl daemon-reload
+#           sudo systemctl enable --now nobi-archive-watchdog.timer
+
+[Unit]
+Description=nobiTrader archive watchdog, every 15 minutes
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=30s
+Persistent=false
+Unit=nobi-archive-watchdog.service
+
+[Install]
+WantedBy=timers.target
