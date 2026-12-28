@@ -54,6 +54,13 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 #                       horizons are hours to seven days, so a 90-day-old row with
 #                       no outcome is never going to get one.
 #   --audit-days 365    a year of "who pressed which button".
+#   --batch 500         rows per committed transaction. Small on purpose: the unit
+#                       holds the write lock for the length of one batch, and the app
+#                       waits 30 s for that lock before giving up. 2,000 was fine when
+#                       a batch took milliseconds; on 2026-12-28 a missing foreign-key
+#                       index made one batch take two minutes and cost a bar of
+#                       journal rows. The batch size is now the ceiling on how long
+#                       any single statement can block the writer.
 #   --vacuum full       the script decides whether to actually vacuum: free pages
 #                       >= 15% of the file, at most once a week, and enough free disk
 #                       for a second copy. VACUUM cannot be made conditional in a
@@ -66,7 +73,7 @@ ExecStart=/opt/nobi/.venv/bin/python /opt/nobi/scripts/journal_maintenance.py pr
     --db /srv/nobi-data/journal.db \
     --max-age-days 90 \
     --audit-days 365 \
-    --batch 2000 \
+    --batch 500 \
     --vacuum full --json
 
 Nice=10

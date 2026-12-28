@@ -312,7 +312,7 @@ async def _position_tick_loop() -> None:
         _ticks[0] += 1
         if _ticks[0] % max(1, int(300 / max(TICK_S, 1))) == 0:
             try:
-                filled = await journal_resolve()
+                filled = await signal_journal.retry_locked(journal_resolve, what="journal resolve")
                 if filled:
                     log.info("journal: %d outcome(s) resolved", filled)
                 voided = journal_void()
@@ -499,7 +499,9 @@ async def _digest_loop() -> None:
 async def _drift_schedule_loop() -> None:
     while True:
         try:
-            result = await asyncio.to_thread(signal_drift.run_due)
+            result = await signal_journal.retry_locked(
+                lambda: asyncio.to_thread(signal_drift.run_due),
+                what="signal drift scheduler")
             if result:
                 log.info("signal drift scheduler completed run %s", result.get("run", {}).get("id"))
         except asyncio.CancelledError:
@@ -1731,7 +1733,8 @@ async def rescan(tf: str = "15m", top: int = SCAN_TOP):
     log.info("rescan %s: %d symbols, FA %d/%d", tf, len(out), len(scored), len(out))
     if os.getenv("NBX_JOURNAL", "1") != "0":
         try:
-            added = await journal_scan(tf, scan_cycle_id=cycle_id)
+            added = await signal_journal.retry_locked(
+                lambda: journal_scan(tf, scan_cycle_id=cycle_id), what="journal write")
             if added:
                 log.info("journal: %d new prediction(s) on %s", added, tf)
         except Exception as e:  # journalling must not break scans
@@ -2047,7 +2050,11 @@ async def _scan_loop_tick(tf: str) -> bool:
     started = time.time()
     ok = True
     try:
-        await rescan(tf)
+        # A scan that dies on a lock loses its whole bar of journal rows, and the
+        # loop will not come back to that bar: on 2026-12-28 the 15m bar at 13:00
+        # is missing from the journal for exactly this reason. Waiting a few
+        # seconds is always better than a hole in the measurement corpus.
+        await signal_journal.retry_locked(lambda: rescan(tf), what=f"scan {tf}")
     except asyncio.CancelledError:
         raise
     except Exception as e:

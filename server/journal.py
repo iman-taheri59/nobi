@@ -27,9 +27,11 @@ a server; fetching candles and scheduling live there.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import csv
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -253,11 +255,57 @@ def log_unreachable_horizons(tf: str, window_bars: int) -> list[str]:
     return missing
 
 
+#: Backoff for a locked database: three retries spanning 3.5 s. Long enough to
+#: outlast a VACUUM's exclusive phase, short enough that the scan loop still runs
+#: inside its own bar.
+LOCKED_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0)
+
+
+def is_locked(exc: BaseException) -> bool:
+    """True when SQLite refused because someone else holds the write lock.
+
+    This is the one error worth retrying: it is transient by definition, and it
+    says nothing about the data. Everything else (`no such table`, `disk I/O
+    error`) must reach the caller unchanged.
+    """
+    return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower()
+
+
+async def retry_locked(call, *, delays: tuple[float, ...] = LOCKED_RETRY_DELAYS,
+                       what: str = "journal") -> Any:
+    """Run `call`, retrying while SQLite reports the database is locked.
+
+    `call` may be a plain callable or a coroutine function; whatever it returns is
+    returned unchanged. Only lock errors are retried — a bug in the statement is
+    not something sleeping can fix.
+    """
+    attempts = len(delays) + 1
+    for attempt in range(attempts):
+        try:
+            result = call()
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # re-raised unless it is a transient lock
+            if not is_locked(exc) or attempt == attempts - 1:
+                raise
+            log.warning("%s: database locked, retry %d/%d in %.1fs",
+                        what, attempt + 1, attempts - 1, delays[attempt])
+            await asyncio.sleep(delays[attempt])
+    raise AssertionError("unreachable")
+
+
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     """Open (and initialise) the journal database."""
     p = Path(path or DB_PATH)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(p, timeout=10)
+    # 30 s, not 10. A full VACUUM of the journal holds the write lock for the whole
+    # rewrite, and on 2026-12-28 a 10 s patience turned that into eleven dropped
+    # operations (a scheduled 15m scan among them — one bar of journal rows, gone).
+    # Waiting is cheap; losing a bar of evidence is not.
+    conn = sqlite3.connect(p, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")

@@ -454,7 +454,10 @@ def test_the_scan_writes_the_ledger_after_the_journal():
     src = _main_source()
     assert "judged = gate_write(tf)" in src
     # After the journal write, so a crash in one recorder cannot cost the other.
-    assert src.index("added = await journal_scan(") < src.index("judged = gate_write(tf)")
+    # The call is wrapped in the WP-2.7 lock retry since 2026-12-28, so the assertion
+    # is on the call itself rather than on the assignment that used to hold it.
+    journal_at = src.index("journal_scan(tf, scan_cycle_id=cycle_id)")
+    assert journal_at < src.index("judged = gate_write(tf)")
 
 
 def test_a_ledger_failure_cannot_break_a_scan():
