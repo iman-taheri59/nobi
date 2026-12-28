@@ -239,37 +239,60 @@ def audit(
         return None
 
 
-async def journal_resolve(tf: str = "15m", symbols: list[str] | None = None) -> int:
-    """Fill in every horizon whose future bars now exist."""
+async def journal_resolve(tf: str | None = None,
+                         symbols: list[str] | None = None) -> int:
+    """Fill in every horizon whose future bars now exist, for every timeframe.
+
+    Two defects lived in the old signature `tf: str = "15m"`, and the box journal
+    shows both (2026-12-28): 15m held 13,633 resolved rows while 1h/4h/D held 273
+    rows and **zero** resolved, because the scheduled call below only ever asked
+    for 15m; and rows the venue can no longer serve were retried forever instead of
+    being frozen. Both are fixed here rather than in the caller: whoever calls this
+    should not have to know which timeframes the journal happens to contain.
+
+    Returns the number of outcomes written (the log line and `_ticks` accounting
+    both treat 0 as "nothing new", which is the common case).
+    """
     conn = signal_journal.connect()
     filled = 0
+    orphaned = 0
     try:
+        frames = [tf] if tf else signal_journal.unresolved_timeframes(conn)
         syms = symbols or [r["symbol"] for r in _cached["universe"][:SCAN_TOP]]
-        for sym in syms:
-            # 2.5.2 — the scan never scores these (no public candles), so the
-            # journal has nothing to resolve for them; asking cost one refused
-            # request per cycle and an `info` line nobody needed.
-            if sym in NOT_A_TA_SYMBOL:
-                continue
-            try:
-                rows, _src = await client.get_candles_ex(sym, tf, 1200)
-            except UpstreamUnavailable as e:
-                # A pair the exchange refuses to publish history for is a fact
-                # about that pair, not a warning to act on: the client has
-                # already remembered it. Reserving `warning` for the cases a
-                # reader should do something about is what keeps the errors tab
-                # worth opening.
-                if (getattr(e, "meta", None) or {}).get("refused"):
-                    log.info("resolve %s skipped: %s", sym, e)
-                else:
-                    log.warning("resolve %s skipped: %s", sym, e)
-                continue
-            if not rows:
-                continue
-            df = candles_to_df(rows)
-            filled += signal_journal.resolve_symbol(conn, sym, tf, df)
+        for frame in frames:
+            for sym in syms:
+                # 2.5.2 — the scan never scores these (no public candles), so the
+                # journal has nothing to resolve for them; asking cost one refused
+                # request per cycle and an `info` line nobody needed.
+                if sym in NOT_A_TA_SYMBOL:
+                    continue
+                try:
+                    rows, _src = await client.get_candles_ex(sym, frame, 1200)
+                except UpstreamUnavailable as e:
+                    # A pair the exchange refuses to publish history for is a fact
+                    # about that pair, not a warning to act on: the client has
+                    # already remembered it. Reserving `warning` for the cases a
+                    # reader should do something about is what keeps the errors tab
+                    # worth opening.
+                    if (getattr(e, "meta", None) or {}).get("refused"):
+                        log.info("resolve %s/%s skipped: %s", sym, frame, e)
+                    else:
+                        log.warning("resolve %s/%s skipped: %s", sym, frame, e)
+                    continue
+                if not rows:
+                    continue
+                df = candles_to_df(rows)
+                filled += signal_journal.resolve_symbol(conn, sym, frame, df)
+                # Everything older than the first bar this symbol still serves is
+                # unreachable from now on; freezing it keeps `pending` meaning
+                # "still being worked on" instead of growing by the day.
+                oldest = int(signal_journal.epoch_seconds(df["t"])[0])
+                orphaned += signal_journal.mark_orphaned(conn, frame, oldest, symbol=sym)
     finally:
         conn.close()
+    if orphaned:
+        log.warning("journal: %d prediction(s) marked %s (older than the venue's "
+                    "candle window)", orphaned, signal_journal.ORPHAN_REASON)
     return filled
 
 
@@ -289,7 +312,7 @@ async def _position_tick_loop() -> None:
         _ticks[0] += 1
         if _ticks[0] % max(1, int(300 / max(TICK_S, 1))) == 0:
             try:
-                filled = await journal_resolve("15m")
+                filled = await journal_resolve()
                 if filled:
                     log.info("journal: %d outcome(s) resolved", filled)
                 voided = journal_void()

@@ -32,6 +32,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -48,6 +49,10 @@ import fees
 from fees import FEE_PCT
 from risk_engine import DEFAULT_RISK_K, DEFAULT_RR_LEVELS, parse_risk_k, parse_rr_levels
 from units import IRT_PRICE_CONTRACT, price_contract
+
+#: Same channel as the app, so a resolve warning lands in the service
+#: journal next to the line that says how many outcomes were filled.
+log = logging.getLogger("nbx-app")
 
 
 def epoch_seconds(values: Any) -> list[int]:
@@ -192,6 +197,49 @@ def horizon_supported(tf: str, horizon_key: str) -> bool:
     seconds = HORIZONS.get(horizon_key)
     step = TF_SECONDS.get(tf)
     return bool(seconds and step and seconds >= step and seconds % step == 0)
+
+
+#: Nobitex's UDF endpoint retains about a week of 15m candles. Measured on the box
+#: on 2026-12-28: a `countback=5000` request returned 659 bars back to
+#: 2026-12-21T08:00, and `from/to` windows 7-30 days old answered `no_data`. A
+#: horizon needs ``bars_for(tf, horizon)`` bars *after* the signal's own bar, so a
+#: window of N bars can only produce horizons needing fewer than N bars.
+#:
+#: H3 (7 days) needs 673 bars on 15m and the venue serves 659-666: it is not late,
+#: it is unreachable. That is why `signal_outcomes` held 13,633 H1, 11,489 H2 and
+#: **zero** H3 rows across 60 days of data. The rule below turns "unreachable" into
+#: a log line instead of a silent zero.
+_WARNED_WINDOWS: set[tuple[str, int]] = set()
+
+
+def horizon_reachable(tf: str, window_bars: int) -> dict[str, bool]:
+    """Which horizons a dataframe of ``window_bars`` bars can produce at all."""
+    return {
+        key: window_bars - 1 >= bars_for(tf, seconds)
+        for key, seconds in HORIZONS.items()
+        if horizon_supported(tf, key)
+    }
+
+
+def log_unreachable_horizons(tf: str, window_bars: int) -> list[str]:
+    """Warn **once per (timeframe, window)** about horizons the window cannot reach.
+
+    Once, because the resolver runs every few minutes and a repeating warning is a
+    warning nobody reads. The set is per process, which is the right scope: a
+    restart is exactly when the operator may be looking.
+    """
+    reach = horizon_reachable(tf, window_bars)
+    missing = [key for key, ok in reach.items() if not ok]
+    if not missing or (tf, window_bars) in _WARNED_WINDOWS:
+        return missing
+    _WARNED_WINDOWS.add((tf, window_bars))
+    needed = max(bars_for(tf, HORIZONS[key]) for key in missing) + 1
+    log.warning(
+        "resolve %s: a window of %d bars cannot reach %s (needs %d bars) — those "
+        "horizons will not be produced from this source until candles are archived "
+        "locally", tf, window_bars, ", ".join(missing), needed,
+    )
+    return missing
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
@@ -589,6 +637,56 @@ def mark_void(conn: sqlite3.Connection, active_symbols: Iterable[str],
     return len(doomed)
 
 
+#: Rows the venue can no longer serve are not "pending": they are unreachable, and
+#: retrying them every five minutes is what made the resolve query scan 205,457
+#: rows on the box while producing ~8 outcomes per cycle. They are frozen with an
+#: explicit reason instead, so the pending count means "still being worked on".
+ORPHAN_REASON = "beyond-retention"
+
+
+def mark_orphaned(conn: sqlite3.Connection, timeframe: str, oldest_bar_ts: int,
+                  *, symbol: str | None = None, now: int | None = None) -> int:
+    """Void rows older than the oldest bar the source still serves.
+
+    Only rows with **no resolved outcome at all** are voided: a row that already has
+    H1/H2 is real evidence and keeps its place in the metrics even when its H3 will
+    never exist. What is left has nothing measurable in it, and never will.
+    """
+    now = now or int(time.time())
+    sql = (
+        "UPDATE signal_log SET voided_at=?, void_reason='" + ORPHAN_REASON + "' "
+        "WHERE timeframe=? AND ts<? AND voided_at IS NULL"
+    )
+    params: list[Any] = [now, timeframe, int(oldest_bar_ts)]
+    if symbol:
+        sql += " AND symbol=?"
+        params.append(symbol.upper())
+    sql += (
+        " AND NOT EXISTS (SELECT 1 FROM signal_outcomes o "
+        "WHERE o.signal_id=signal_log.id AND o.resolved_at IS NOT NULL)"
+    )
+    cur = conn.execute(sql, params)
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
+def unresolved_timeframes(conn: sqlite3.Connection) -> list[str]:
+    """Timeframes that still have rows worth resolving, shortest bar first.
+
+    The resolver used to run for `15m` only, which is why 273 rows on 1h/4h/D sat
+    unresolved for two months while the loop happily filled 15m. Asking the journal
+    which timeframes it contains means a new timeframe is covered the day it
+    appears, and a timeframe with nothing pending — the normal state of 4h — costs
+    one cheap query per cycle instead of 39 candle requests.
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT timeframe FROM signal_log WHERE voided_at IS NULL AND id NOT IN ("
+        "  SELECT signal_id FROM signal_outcomes WHERE resolved_at IS NOT NULL)"
+    ).fetchall()
+    known = [r[0] for r in rows if r[0] in TF_SECONDS]
+    return sorted(known, key=lambda tf: TF_SECONDS[tf])
+
+
 # --------------------------------------------------------------------------- #
 # Outcome simulation (pure)
 # --------------------------------------------------------------------------- #
@@ -778,6 +876,7 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
         int(t) + step: i
         for i, t in enumerate(epoch_seconds(df["t"]))
     }
+    unreachable = set(log_unreachable_horizons(tf, len(df)))
     pending = conn.execute(
         # Only LONG rows have a tradeable R; EXIT/NEUTRAL are recorded for
         # research but never scored as trades.
@@ -795,7 +894,7 @@ def resolve_symbol(conn: sqlite3.Connection, symbol: str, tf: str,
         if i is None:
             continue
         for key, seconds in HORIZONS.items():
-            if not horizon_supported(tf, key):
+            if not horizon_supported(tf, key) or key in unreachable:
                 continue
             bars = bars_for(tf, seconds)
             if i + bars > len(df) - 1:

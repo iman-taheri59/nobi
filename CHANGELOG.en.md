@@ -4,6 +4,20 @@
 
 ## Unreleased
 
+- **Outcome resolution: every timeframe, and honesty about what the source cannot
+  give (WP-2.1/2.2):** three defects with one root cause were measured on the box
+  journal. (1) The scheduled loop only ever called `journal_resolve("15m")`, so 273
+  rows on `1h`/`4h`/`D` produced **zero** outcomes in two months; the journal now
+  reports which timeframes have rows waiting and all of them are resolved. (2) The
+  venue retains ~666 fifteen-minute bars while H3 needs 673, so H3 on 15m was
+  **structurally impossible** and nobody knew (13,633 H1, 11,489 H2, zero H3 across
+  60 days). `horizon_reachable()` now computes that, unreachable horizons are skipped
+  and one warning per timeframe/window says why. (3) Rows older than the venue's
+  window are no longer left "pending": `mark_orphaned()` freezes them with
+  `void_reason='beyond-retention'` — but only rows with **no** resolved outcome; a
+  row that already has H1/H2 is evidence and stays. Side effect: the `pending` query
+  no longer scans 205,457 rows every five minutes. The maintenance report uses the
+  measured 666-bar window (not the requested 1200) and prints `h3_reachable`.
 - **The report now counts *why* a row is unresolved (WP-2.1/2.2 groundwork):** on the
   box 94% of signals had no resolved outcome, and a resolution percentage alone does
   not say why. The `resolution` block in `report` puts every unresolved row in
