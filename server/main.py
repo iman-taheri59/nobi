@@ -42,6 +42,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import _env  # noqa: F401 — must precede every module that reads os.environ
 import adaptive
+import archive_watch
 import auth
 import auth_api
 import backup_state
@@ -1342,6 +1343,25 @@ async def cache_stats():
     return CANDLE_CACHE.stats() | {"ok": True, "security": {"auth_mode": auth_mode()}}
 
 
+#: Where the raw market archive lives. Kept here so `/api/health` and the watchdog
+#: timer read the same default; both can be overridden with NBX_ARCHIVE_DIR.
+ARCHIVE_STALE_S = float(os.getenv("NBX_ARCHIVE_STALE_S", "1800"))
+
+
+def _archive_snapshot() -> dict[str, Any]:
+    """Whether `nobi-market-archive.timer` is actually writing files.
+
+    Installed is not running: the archive died on 24 Nov 2026 and nothing noticed
+    for a month, because the only place that knew was a directory nobody looked
+    at. This reads the filesystem, so a stopped timer is visible from the
+    dashboard without asking systemd anything.
+    """
+    try:
+        return archive_watch.status(stale_after_s=ARCHIVE_STALE_S)
+    except Exception as exc:                      # pragma: no cover - defensive
+        return {"state": "unreadable", "ok": None, "detail": type(exc).__name__}
+
+
 def _backup_snapshot() -> dict[str, Any]:
     """Never let a status file break the health endpoint a monitor depends on."""
     try:
@@ -1401,6 +1421,10 @@ async def health():
         # channel is Telegram — and a backup whose alerts need a bot nobody has
         # created yet can fail silently. `missing` means no timer ran at all.
         "backup": _backup_snapshot(),
+        # WP-2.8: the archive writes every five minutes; `state != "ok"` here means
+        # the evidence window is not being filled, which is the failure that took a
+        # month to notice last time.
+        "archive": _archive_snapshot(),
     }
 
 

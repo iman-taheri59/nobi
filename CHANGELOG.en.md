@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+- **Archive watchdog (WP-2.8):** the archive timer wrote nothing between 25 November
+  and 27 December 2026 and nothing said so — it was found with `du`, after ~9,600
+  unrecoverable runs. `systemctl is-enabled` reported "enabled" the whole time.
+  `server/archive_watch.py` now asks the filesystem how old the newest file is;
+  `/api/health` publishes it as an `archive` block in the `backup_state` vocabulary
+  (`ok`/`stale`/`empty`/`missing`/`unreadable`, and never a 500); and
+  `scripts/archive_watchdog.py` runs every 15 minutes, alerts at 30 minutes of
+  staleness, at most once an hour, sends a recovery message, and exits non-zero so
+  `systemctl status` agrees with the message
 - **The missing `scan_candidates.signal_id` index (WP-2.6):** pruning was effectively
   unrunnable. `scan_candidates.signal_id` is a foreign key with `ON DELETE SET NULL`
   and **no index**, so with `foreign_keys=ON` every deleted `signal_log` row triggered

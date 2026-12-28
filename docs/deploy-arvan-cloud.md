@@ -911,6 +911,41 @@ journalctl -u nobi-journal-maintenance -n 40 --no-pager
 `maintenance.last_full_vacuum_at`) می‌نویسد — پس «آخرین بار کِی تمیز شد» از خودِ
 دیتابیس پرسیدنی است، نه از history شل.
 
+### الف‑۳) نگهبان آرشیو: تایمری که نصب است، تایمری نیست که اجرا می‌شود
+
+`nobi-market-archive.timer` هر پنج دقیقه دو فایل می‌نویسد. بین ۲۵ نوامبر و ۲۷
+دسامبر ۲۰۲۶ **هیچ‌چیز** نوشت و هیچ‌چیزی خبر نداد: کشفش با `du` و تصادفی بود، بعد
+از ~۹٬۶۰۰ اجرای از دست رفته‌ای که بازسازی‌شدنی نیستند (دفتر سفارش گذشته را کسی
+ذخیره نکرده). `systemctl is-enabled` هم در تمام آن مدت «فعال» می‌گفت، چون وضعیت
+unit را می‌گوید نه وضعیت دیسک را.
+
+نگهبان همان چیزی را می‌پرسد که فقط فایل‌سیستم می‌تواند جواب بدهد: **mtime
+تازه‌ترین فایل آرشیو چقدر است؟**
+
+```bash
+sudo cp /opt/nobi/deploy/nobi-archive-watchdog.service /etc/systemd/system/
+sudo cp /opt/nobi/deploy/nobi-archive-watchdog.timer   /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now nobi-archive-watchdog.timer
+
+systemctl list-timers --all | grep nobi-archive-watchdog
+sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/archive_watchdog.py --json
+```
+
+| | |
+|---|---|
+| دورهٔ اجرا | **هر ۱۵ دقیقه** (`*:0/15`) — نه روزانه: بررسی روزانه در برابر نویسندهٔ پنج‌دقیقه‌ای تا ۲۴ ساعت کور است |
+| آستانهٔ کهنگی | **۳۰ دقیقه** = شش اجرای از دست رفته؛ یک ری‌استارت یا یک دیسک کند آلارم نمی‌دهد |
+| تکرار آلارم | حداکثر **یک‌بار در ساعت**، در فایل وضعیت `/srv/nobi-data/reports/archive-watch.json` — قطعی طولانی نباید کانال را غرق کند و باعث mute شدنش شود |
+| پیام بازگشت | وقتی آرشیو دوباره تازه شد، یک پیام `recovered` می‌رود و حالت صفر می‌شود |
+| کد خروج | `0` تازه، `1` کهنه/غایب/نخواندنی — عمدی، تا `systemctl status` و هر مانیتوری بالای آن با همان پیامی که فرستاده شد هم‌نظر باشند |
+
+بلوک `archive` در `/api/health` همین محاسبه را برمی‌گرداند، با واژگانی که
+`backup_state` هم استفاده می‌کند: `ok` / `stale` / `empty` / `missing` /
+`unreadable`. اگر ریشهٔ آرشیو وجود نداشته باشد، health خطا نمی‌دهد و ۵۰۰
+برنمی‌گرداند — یک health که به‌خاطر پوشهٔ غایب بمیرد، همان مانیتورینگی را می‌کشد
+که باید غیبت را ببیند.
+
 **بلوک `resolution` در `report` (زمینه‌سازی WP‑2.1/2.2):** چون ۹۴٪ ردیف‌ها نتیجه
 ندارند، گزارش حالا خودِ «چرا» را می‌شمارد. هر ردیف حل‌نشده دقیقاً در یک سطل می‌افتد:
 
