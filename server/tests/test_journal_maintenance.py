@@ -510,3 +510,87 @@ def test_resolvable_uses_the_first_horizon_the_timeframe_can_express(db: Path) -
 
     assert bucket["too_young"] == 1
     assert bucket["resolvable"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# The two tiered prune classes (2026-12-28)
+#
+# On the box the journal was 87.8% `EXIT` rows and 110,552 rows the system itself
+# had marked `beyond-retention`. Neither class can ever produce an outcome, so
+# neither is "old evidence" — but both were being kept forever by a rule that only
+# knew about age and resolution.
+# --------------------------------------------------------------------------- #
+def _row(conn: sqlite3.Connection, *, ts: int, symbol: str, direction: str = "LONG",
+         void_reason: str | None = None, timeframe: str = "15m") -> int:
+    cur = conn.execute(
+        "INSERT INTO signal_log(ts, symbol, timeframe, direction, composite, "
+        "voided_at, void_reason) VALUES (?,?,?,?,?,?,?)",
+        (ts, symbol, timeframe, direction, 1.0,
+         None if void_reason is None else _now(), void_reason))
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def test_prune_deletes_rows_the_journal_already_voided(db: Path) -> None:
+    """A row marked `beyond-retention` cannot resolve, so its age is not the question."""
+    conn = journal.connect(db)
+    old_voided = _row(conn, ts=_now() - 10 * DAY, symbol="OLDVOID",
+                      void_reason="beyond-retention")
+    _row(conn, ts=_now() - 1 * DAY, symbol="NEWVOID", void_reason="beyond-retention")
+    kept_with_h1 = _row(conn, ts=_now() - 10 * DAY, symbol="VOIDWITHH1",
+                        void_reason="symbol-left-universe")
+    _outcome(conn, kept_with_h1, resolved=True, horizon="H1")
+    conn.commit()
+    conn.close()
+
+    out = jm.prune(db, dry_run=False, vacuum_mode="none")
+
+    assert out["deleted"]["signal_log_voided"] == 1
+    conn = journal.connect(db)
+    ids = {r[0] for r in conn.execute("SELECT id FROM signal_log")}
+    conn.close()
+    assert old_voided not in ids
+    assert kept_with_h1 in ids          # an H1 is evidence at any age
+
+
+def test_prune_deletes_old_rows_that_are_never_scored(db: Path) -> None:
+    """Only LONG is scored, so an old EXIT/NEUTRAL row is dead weight, not history."""
+    conn = journal.connect(db)
+    _row(conn, ts=_now() - 40 * DAY, symbol="OLDEXIT", direction="EXIT")
+    _row(conn, ts=_now() - 40 * DAY, symbol="OLDNEUTRAL", direction="NEUTRAL")
+    keep_exit = _row(conn, ts=_now() - 10 * DAY, symbol="NEWEXIT", direction="EXIT")
+    keep_long = _row(conn, ts=_now() - 40 * DAY, symbol="OLDLONG", direction="LONG")
+    conn.commit()
+    conn.close()
+
+    out = jm.prune(db, dry_run=False, vacuum_mode="none")
+
+    assert out["deleted"]["signal_log_not_scored"] == 2
+    conn = journal.connect(db)
+    ids = {r[0] for r in conn.execute("SELECT id FROM signal_log")}
+    conn.close()
+    assert ids == {keep_exit, keep_long}   # inside 30 days, and the LONG row
+
+
+def test_prune_dry_run_counts_the_tiers_and_deletes_nothing(db: Path) -> None:
+    conn = journal.connect(db)
+    _row(conn, ts=_now() - 20 * DAY, symbol="VOID1", void_reason="beyond-retention")
+    _row(conn, ts=_now() - 40 * DAY, symbol="EXIT1", direction="EXIT")
+    conn.commit()
+    rows_before = conn.execute("SELECT COUNT(*) FROM signal_log").fetchone()[0]
+    conn.close()
+
+    out = jm.prune(db, dry_run=True, vacuum_mode="none")
+
+    assert out["plan"]["signal_log_voided"] == 1
+    assert out["plan"]["signal_log_not_scored"] == 1
+    conn = journal.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM signal_log").fetchone()[0] == rows_before
+    conn.close()
+
+
+@pytest.mark.parametrize("kwargs", [{"void_days": 1}, {"not_scored_days": 3}])
+def test_prune_refuses_a_tier_below_the_floor_without_force(db: Path, kwargs) -> None:
+    """Same rule as `--max-age-days`: a typo must not delete more than intended."""
+    with pytest.raises(ValueError):
+        jm.prune(db, dry_run=True, vacuum_mode="none", **kwargs)
