@@ -475,3 +475,38 @@ def test_rows_that_are_never_scored_are_not_called_resolvable(db: Path) -> None:
     assert bucket["long_rows"] == 1
     assert bucket["long_resolution_pct"] == 0.0
     assert jm.SCOREABLE_DIRECTION == "LONG"
+
+
+def test_horizon_support_matches_the_app() -> None:
+    """The script duplicates `journal.horizon_supported`; the copy must not drift."""
+    for tf in jm.TF_SECONDS:
+        for key in jm.HORIZONS:
+            assert jm.horizon_supported(tf, key) == journal.horizon_supported(tf, key), (
+                tf, key)
+
+
+def test_resolvable_uses_the_first_horizon_the_timeframe_can_express(db: Path) -> None:
+    """4h cannot express H1, so a two-hour-old 4h row is not "resolvable now".
+
+    H1 is one hour; a 4h candle is four. Counting the bucket from H1 labelled those
+    rows resolvable while nothing could be produced from them for another 20 hours —
+    and on the box that showed up as `4h … resolvable-now 9 · 0 resolved` sitting
+    there forever.
+    """
+    assert jm.horizon_supported("4h", "H1") is False
+    assert jm.horizon_supported("4h", "H2") is True
+    assert jm.youngest_supported_bars("4h") == 6          # H2 = 24h = 6 bars
+    assert jm.youngest_supported_bars("15m") == 4         # H1 = 1h = 4 bars
+    assert jm.horizon_supported("D", "H1") is False       # 1h < 1 day
+    assert jm.youngest_supported_bars("D") == 1           # H2 = 1 day = 1 bar
+
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 2 * 3600, symbol="YOUNG4H", timeframe="4h")
+    _signal(conn, ts=_now() - 30 * 3600, symbol="MATURE4H", timeframe="4h")
+    conn.commit()
+    conn.close()
+
+    bucket = {b["tf"]: b for b in jm.report(db)["resolution"]["by_timeframe"]}["4h"]
+
+    assert bucket["too_young"] == 1
+    assert bucket["resolvable"] == 1
