@@ -2081,6 +2081,43 @@ async def _scan_loop_tick(tf: str) -> bool:
     return ok
 
 
+def scan_loop_timeframes(value: str | None = None) -> list[str]:
+    """Timeframes the scheduled scan covers, in the order given.
+
+    `NBX_SCAN_LOOP_TFS` is a comma list; `NBX_SCAN_LOOP_TF` stays supported as the
+    single-timeframe form of the same setting.
+
+    Before this the loop took **one** timeframe, so a box that scheduled only `15m`
+    wrote `1h`/`4h`/`D` rows exclusively when a browser happened to open those
+    boards. The measured journal had four 1h bars in fifty days — and that is the
+    entire supply any H3 (seven days of bars) evidence could be built from. The two
+    H3 outcomes that did resolve came from rows that old, which is why they could
+    resolve at all.
+
+    An unknown name **raises**, exactly like a bad interval: silently dropping it
+    would leave an operator convinced the daily board is being scanned while no row
+    ever appears for it.
+    """
+    if value is None:
+        raw = os.getenv("NBX_SCAN_LOOP_TFS")
+        if raw is None or not str(raw).strip():
+            raw = os.getenv("NBX_SCAN_LOOP_TF", "")
+    else:
+        raw = value
+    parts = [part.strip() for part in str(raw or "").replace(";", ",").split(",") if part.strip()]
+    if not parts:
+        parts = ["15m"]
+    unknown = [part for part in parts if part not in TIMEFRAMES]
+    if unknown:
+        raise ValueError(
+            f"unknown scan-loop timeframe(s) {unknown}; known: {', '.join(TIMEFRAMES)}")
+    out: list[str] = []
+    for part in parts:
+        if part not in out:
+            out.append(part)
+    return out
+
+
 async def _scan_loop() -> None:
     """ADR-0024 — scan on a timer so evidence does not need an open tab."""
     try:
@@ -2100,29 +2137,62 @@ async def _scan_loop() -> None:
             "runs": 0,
         }
         return
-    _cached["scan_loop"] = {
-        "enabled": bool(every),
-        "interval_s": every or None,
-        "last_at": None,
-        "runs": 0,
-    }
+    try:
+        tfs = scan_loop_timeframes()
+    except ValueError as e:
+        # Same rule as a bad interval: refuse loudly and stay off. A loop that
+        # quietly scans a shorter list than the operator configured is a loop
+        # whose absence nobody notices until the numbers are wrong.
+        log.error("scan loop refused: %s", e)
+        errorlog.capture(source="task.scan-loop", exc=e, message="scheduled scan refused")
+        _cached["scan_loop"] = {
+            "enabled": False,
+            "interval_s": None,
+            "last_at": None,
+            "runs": 0,
+            "error": str(e),
+            "timeframes": [],
+        }
+        return
+    state: dict = {"enabled": bool(every), "interval_s": every or None,
+                   "last_at": None, "runs": 0}
+    if every:
+        state["timeframes"] = tfs
+    _cached["scan_loop"] = state
     if not every:
         return
-    tf = os.getenv("NBX_SCAN_LOOP_TF", "15m")
     grace = scan_loop_grace_seconds()
     log.info(
         "scan loop: on %s, %d s after each bar closes (cap %d s; the ledger no longer needs an open tab)",
-        tf, grace, every,
+        ", ".join(tfs), grace, every,
     )
+    # Each timeframe is scheduled against **its own** bar: 15m every fifteen
+    # minutes, 1h on the hour, 4h and D rarely. One shared stopwatch would either
+    # scan 1h sixteen times too often or D never, which is how the journal ended
+    # up with no coarse-timeframe rows at all.
+    due: dict[str, float] = {}
     while True:
-        # 2.5.6 — wait for the *bar*, not for a stopwatch. `sleep(every)` after a
-        # 35 s scan drifted the tick ~35 s later every cycle (11:15:27 → 11:31:04 →
-        # 11:46:39 …), so for part of each hour the scan ran just *before* a bar
-        # closed and judged the previous one — a card up to ~30 min behind the
-        # chart. Aligning to the close keeps the lag at `grace` + scan time.
-        await asyncio.sleep(scan_loop_delay(tf, every, grace))
-        await _scan_loop_tick(tf)
+        now = time.time()
+        for frame in tfs:
+            due.setdefault(frame, now + scan_loop_delay(frame, every, grace, now=now))
+        tf = min(tfs, key=lambda frame: due[frame])
+        await asyncio.sleep(max(0.0, due[tf] - time.time()))
+        now = time.time()
+        for frame in [f for f in tfs if due[f] <= now + SCAN_LOOP_SETTLE_S]:
+            await _scan_loop_tick(frame)
+            due[frame] = time.time() + scan_loop_delay(
+                frame, every, grace, now=time.time())
+        # 2.5.6 — the wait is for the *bar*, not for a stopwatch. `sleep(every)`
+        # after a 35 s scan drifted the tick ~35 s later every cycle (11:15:27 →
+        # 11:31:04 → 11:46:39 …), so for part of each hour the scan ran just
+        # *before* a bar closed and judged the previous one — a card up to ~30 min
+        # behind the chart. `scan_loop_delay` aligns to the close; the lag stays at
+        # `grace` + scan time.
 
+
+#: Slack allowed between the moment a bar is due and the clock reading after the
+#: sleep returns, so a 2 ms overshoot does not postpone the scan by a whole bar.
+SCAN_LOOP_SETTLE_S = 1.0
 
 #: Seconds after a bar closes before the scheduled scan asks for it. The venue
 #: finalises the candle a few seconds after the boundary; asking too early reads

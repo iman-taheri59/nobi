@@ -294,3 +294,76 @@ def test_grace_is_bounded_like_the_interval(monkeypatch):
     for bad in ("2", "301", "soon", "-1"):
         with pytest.raises(ValueError):
             main.scan_loop_grace_seconds(bad)
+
+
+# --------------------------------------------------------------------------- #
+# 5. Every configured timeframe, each on its own bar
+#
+# The loop used to take exactly one timeframe (`NBX_SCAN_LOOP_TF`, default 15m).
+# A box that scheduled only 15m therefore wrote `1h`/`4h`/`D` journal rows only
+# when a browser happened to open those boards: the measured journal held four 1h
+# bars in fifty days, which is the whole supply any H3 evidence could come from.
+# --------------------------------------------------------------------------- #
+def test_the_loop_defaults_to_15m_and_parses_a_list(monkeypatch):
+    monkeypatch.delenv("NBX_SCAN_LOOP_TFS", raising=False)
+    monkeypatch.delenv("NBX_SCAN_LOOP_TF", raising=False)
+    assert main.scan_loop_timeframes() == ["15m"]
+    assert main.scan_loop_timeframes("15m,1h,4h,D") == ["15m", "1h", "4h", "D"]
+    assert main.scan_loop_timeframes(" 1h ; 1h,4h ,,") == ["1h", "4h"]
+
+
+def test_the_single_timeframe_setting_still_works(monkeypatch):
+    """The one-timeframe form keeps working; a box that has it keeps its behaviour."""
+    monkeypatch.delenv("NBX_SCAN_LOOP_TFS", raising=False)
+    monkeypatch.setenv("NBX_SCAN_LOOP_TF", "4h")
+    assert main.scan_loop_timeframes() == ["4h"]
+
+
+@pytest.mark.parametrize("bad", ["15m,7m", "h1", "1H"])
+def test_an_unknown_timeframe_is_refused_not_dropped(monkeypatch, bad):
+    """Dropping it would leave an operator sure the daily board was being scanned."""
+    with pytest.raises(ValueError):
+        main.scan_loop_timeframes(bad)
+
+
+def test_an_unknown_timeframe_refuses_the_loop(monkeypatch):
+    monkeypatch.setenv("NBX_SCAN_LOOP_S", "900")
+    monkeypatch.setenv("NBX_SCAN_LOOP_TFS", "15m,7m")
+    main._cached.pop("scan_loop", None)
+    run(main._scan_loop())                      # returns, does not raise
+    state = main._cached["scan_loop"]
+    assert state["enabled"] is False
+    assert "7m" in state["error"]
+
+
+def test_the_scheduled_loop_scans_every_configured_timeframe(monkeypatch):
+    monkeypatch.setenv("NBX_SCAN_LOOP_S", "900")
+    monkeypatch.setenv("NBX_SCAN_LOOP_TFS", "15m,1h")
+    seen: list[str] = []
+
+    async def fake_tick(tf: str) -> bool:
+        seen.append(tf)
+        if len(seen) >= 4:
+            raise asyncio.CancelledError
+        return True
+
+    monkeypatch.setattr(main, "_scan_loop_tick", fake_tick)
+    monkeypatch.setattr(main, "scan_loop_delay",
+                        lambda tf, every, grace, *, now=None: 0.01)
+    main._cached.pop("scan_loop", None)
+    with pytest.raises(asyncio.CancelledError):
+        run(main._scan_loop())
+
+    assert set(seen[:2]) == {"15m", "1h"}      # both, not just the first
+    assert main._cached["scan_loop"]["timeframes"] == ["15m", "1h"]
+
+
+def test_each_timeframe_is_scheduled_against_its_own_bar():
+    """1h waits for the hour, 15m for the quarter — one stopwatch cannot do both."""
+    base = 1_700_000_000.0                    # a whole number of hours, not of 15m
+    now = base + 60.0
+    d_15m = main.scan_loop_delay("15m", 900, 20, now=now)
+    d_1h = main.scan_loop_delay("1h", 900, 20, now=now)
+    assert 0 < d_15m <= 900
+    assert 1_400 < d_1h <= 3_600 + 20         # next hour, ~59 minutes away
+    assert d_1h > d_15m

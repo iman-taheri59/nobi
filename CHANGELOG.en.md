@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+- **The scan loop covers every timeframe (`NBX_SCAN_LOOP_TFS`):** it used to take
+  one timeframe (`NBX_SCAN_LOOP_TF`, default `15m`), so `journal_scan` ran for
+  `1h`/`4h`/`D` only when a browser opened those boards. Measured on the box: the
+  entire 1h history over fifty days was four bars (39 symbols x 4) — and those four
+  bars produced the only two H3 outcomes once the resolver was fixed, which says H3
+  on 1h was always measurable and simply had no supply. The setting is a list now and
+  each timeframe is scheduled against **its own** bar (15m quarterly, 1h on the hour,
+  4h every four hours, D daily). The single-timeframe `NBX_SCAN_LOOP_TF` still works;
+  an unknown name raises and turns the loop off instead of being dropped silently.
 - **The "resolvable" bucket now counts from the first horizon the timeframe can
   express:** 4h never produces H1 (one hour is shorter than its bar) and neither does
   D, but the report measured both against H1. On the box that showed as
