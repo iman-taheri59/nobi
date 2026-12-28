@@ -1,0 +1,95 @@
+# /etc/systemd/system/nobi-journal-maintenance.service
+#
+# One run of journal housekeeping: delete the part of `signal_log` that can never
+# become evidence, collect the shadow-outcome orphans, apply the `audit_log` policy,
+# and — only when enough pages are actually free, at most once a week, and only with
+# room on disk — reclaim them with a full VACUUM.
+#
+# Install:  sudo cp deploy/nobi-journal-maintenance.service /etc/systemd/system/
+#           sudo cp deploy/nobi-journal-maintenance.timer   /etc/systemd/system/
+#           sudo systemctl daemon-reload
+#           sudo systemctl enable --now nobi-journal-maintenance.timer
+# Check:    systemctl list-timers --all | grep nobi-journal-maintenance
+#           sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/journal_maintenance.py report --db /srv/nobi-data/journal.db
+#           sudo systemctl start nobi-journal-maintenance.service
+#           journalctl -u nobi-journal-maintenance -n 40 --no-pager
+#
+# Why this exists (WP-2.4 / R-03): the journal was measured at 450,228,224 bytes on
+# 2026-12-27 and nothing in `server/journal.py` deletes a row or vacuums — every
+# signal ever recorded still costs disk, and every future delete would leave its
+# pages in the file. The backup job compresses those dead rows into the archive
+# every night and stores ten of them; pruning is the only thing that makes the
+# steady state stop growing.
+#
+# Why 02:50 and not later: the backup at 02:40 takes ~22 s and VACUUM rewrites the
+# whole file, so this must not overlap it. Both finish well before Nobitex recomputes
+# volume tiers between 03:00 and 04:00.
+#
+# Why Type=oneshot with StartLimitIntervalSec=0: a failed night must not consume a
+# start limit and silence the timer forever.
+
+[Unit]
+Description=nobiTrader journal maintenance (prune dead rows, gated VACUUM)
+Documentation=file:///opt/nobi/docs/deploy-arvan-cloud.md
+After=local-fs.target
+# The prune writes to the live database, so it must not race the backup's snapshot
+# of the same file — and the backup must not snapshot a file mid-VACUUM.
+After=nobi-state-backup.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=nobi
+Group=nobi
+WorkingDirectory=/opt/nobi
+
+EnvironmentFile=-/etc/nobi/nobi.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# The policy lives here, in one line, so that "what gets deleted" is answerable by
+# reading the unit rather than the script:
+#
+#   --max-age-days 90   signals older than 90 days with no resolved outcome. H1/H2/H3
+#                       horizons are hours to seven days, so a 90-day-old row with
+#                       no outcome is never going to get one.
+#   --audit-days 365    a year of "who pressed which button".
+#   --vacuum full       the script decides whether to actually vacuum: free pages
+#                       >= 15% of the file, at most once a week, and enough free disk
+#                       for a second copy. VACUUM cannot be made conditional in a
+#                       unit file, so the decision belongs in the script.
+#
+# Resolved signals are deliberately NOT deleted: they are the measurement corpus
+# (expectancy, win rate, IC, shadow arms). `--resolved-days N` exists for when disk
+# matters more than history, and it is not in this unit.
+ExecStart=/opt/nobi/.venv/bin/python /opt/nobi/scripts/journal_maintenance.py prune \
+    --db /srv/nobi-data/journal.db \
+    --max-age-days 90 \
+    --audit-days 365 \
+    --batch 2000 \
+    --vacuum full --json
+
+Nice=10
+IOSchedulingClass=idle
+# A VACUUM of a 450 MB journal measured in seconds, not minutes; anything past this
+# is stuck, and a stuck maintenance run holds a write lock on the live journal.
+TimeoutStartSec=30min
+
+# --- hardening (same shape as nobi.service) ------------------------------- #
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# VACUUM writes a temporary copy of the database, which lands here.
+ReadWritePaths=/srv/nobi-data
