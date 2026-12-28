@@ -335,3 +335,74 @@ def test_cli_prune_json_roundtrip(db: Path, capsys: pytest.CaptureFixture[str]) 
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["deleted"]["signal_log_unresolved"] == 1
+
+
+# --- resolution diagnosis (WP-2.1/2.2 groundwork) ---------------------------
+
+def test_horizon_constants_match_the_app() -> None:
+    """The script duplicates the horizon table to stay standalone; this keeps it true."""
+    assert jm.HORIZONS == journal.HORIZONS
+    assert jm.TF_SECONDS == journal.TF_SECONDS
+
+
+def test_unresolved_rows_are_bucketed_by_cause(db: Path) -> None:
+    conn = journal.connect(db)
+    # 15m: the resolver's 1200-bar window is 12.5 days.
+    young = _signal(conn, ts=_now() - 2 * DAY, symbol="YOUNGIRT")          # H3 not matured
+    resolvable = _signal(conn, ts=_now() - 9 * DAY, symbol="READYIRT")     # 7d..12.5d
+    beyond = _signal(conn, ts=_now() - 40 * DAY, symbol="OLDIRT")          # past the window
+    conn.execute("UPDATE signal_log SET price_contract=? WHERE symbol LIKE '%IRT'",
+                 (jm.IRT_PRICE_CONTRACT,))
+    conn.commit()
+    conn.close()
+
+    block = jm.report(db)["resolution"]
+
+    bucket = {b["tf"]: b for b in block["by_timeframe"]}["15m"]
+    assert bucket["too_young"] == 1
+    assert bucket["resolvable"] == 1
+    assert bucket["beyond_window"] == 1
+    assert bucket["hidden_by_view"] == 0
+    assert bucket["window_days"] == pytest.approx(12.5)
+    assert bucket["rows"] == 3
+    assert (bucket["too_young"] + bucket["resolvable"] + bucket["beyond_window"]
+            + bucket["resolved"] + bucket["hidden_by_view"]) == bucket["rows"]
+    assert young and resolvable and beyond          # ids are only used to build the rows
+
+
+def test_rows_the_evidence_view_hides_are_counted_apart(db: Path) -> None:
+    """`signal_evidence` hides IRT rows whose `price_contract` is not the current one.
+
+    Such a row is invisible to `resolve_symbol`, so it will never gain an outcome no
+    matter how long the loop runs — a data repair, not a scheduling change.
+    """
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 9 * DAY, symbol="LEGACYIRT")     # price_contract NULL
+    hidden_row = _signal(conn, ts=_now() - 40 * DAY, symbol="LEGACY2IRT")
+    assert hidden_row
+    conn.commit()
+    conn.close()
+
+    block = jm.report(db)["resolution"]
+
+    assert block["hidden_by_view"] == 2
+    bucket = {b["tf"]: b for b in block["by_timeframe"]}["15m"]
+    # ... and they are not double-counted inside the timing buckets.
+    assert bucket["too_young"] == 0
+    assert bucket["resolvable"] == 0
+    assert bucket["beyond_window"] == 0
+
+
+def test_horizon_counts_are_reported(db: Path) -> None:
+    conn = journal.connect(db)
+    sid = _signal(conn, ts=_now() - 9 * DAY, symbol="BOTHIRT")
+    _outcome(conn, sid, resolved=True, horizon="H1")
+    _outcome(conn, sid, resolved=True, horizon="H3")
+    conn.commit()
+    conn.close()
+
+    block = jm.report(db)["resolution"]
+
+    assert block["by_horizon"] == {"H1": 1, "H3": 1}
+    assert block["resolve_window_bars"] == 1200
+    assert block["price_contract_expected"] == jm.IRT_PRICE_CONTRACT
