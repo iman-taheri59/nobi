@@ -86,6 +86,20 @@ MIN_AGE_DAYS = 7
 #: `audit_log` is the record of who pressed which button. Keep a year.
 DEFAULT_AUDIT_DAYS = 365
 
+#: Rows the journal has already declared unreachable — `void_reason='beyond-retention'`
+#: from `mark_orphaned`, `symbol-left-universe` from `mark_void`. They are not pending,
+#: they will never gain an outcome, and every reader filters them out. Seven days is
+#: not a policy choice, it is the audit window: long enough to notice that
+#: `mark_orphaned` froze more than it should have, short enough to stop paying for it.
+DEFAULT_VOID_DAYS = 7
+
+#: Rows whose direction is not LONG. `resolve_symbol` scores `direction='LONG'` only,
+#: so these never resolve by design — on the box they were 87.8% of the table and
+#: ~200 MB. Their scan-time twin already lives in `scan_candidates` and
+#: `gate_verdict_reasons` with the gate verdicts attached, which is where regime
+#: questions should be asked, so a month of the journal copy is generous.
+DEFAULT_NOT_SCORED_DAYS = 30
+
 #: Resolution of a signal, as a SQL predicate. A row is resolved when at least one
 #: of its horizons has been measured; `resolved_at IS NULL` means it is pending.
 _RESOLVED = ("EXISTS (SELECT 1 FROM signal_outcomes o "
@@ -523,6 +537,31 @@ def _count_candidates(conn: sqlite3.Connection, *, cutoff: int, resolved_cutoff:
     return {"unresolved": int(unresolved), "resolved": int(resolved), "batch": batch}
 
 
+def _void_where(cutoff: int | None) -> tuple[str, tuple]:
+    """Rows the journal itself declared unreachable, older than ``cutoff``.
+
+    `NOT {_RESOLVED}` is not decoration: `mark_void` can freeze a row that already
+    has an H1 (it only skips rows with an H2), and that H1 is real evidence.
+    """
+    return (f"s.ts < ? AND s.void_reason IS NOT NULL AND NOT {_RESOLVED}",
+            (int(cutoff or 0),))
+
+
+def _not_scored_where(cutoff: int | None) -> tuple[str, tuple]:
+    """Rows whose direction is never scored, older than ``cutoff``.
+
+    Voided rows are excluded so the two classes cannot count the same row twice and
+    the numbers in the report add up to what was deleted.
+    """
+    return (f"s.ts < ? AND s.direction != ? AND s.void_reason IS NULL AND NOT {_RESOLVED}",
+            (int(cutoff or 0), SCOREABLE_DIRECTION))
+
+
+def _count_where(conn: sqlite3.Connection, where: str, params: tuple) -> int:
+    return int(conn.execute(
+        f"SELECT COUNT(*) FROM signal_log s WHERE {where}", params).fetchone()[0])
+
+
 def _delete_batches(conn: sqlite3.Connection, where: str, params: tuple,
                     *, batch: int, pause: float, max_batches: int) -> int:
     """Delete in committed batches so a live service never waits on one long lock."""
@@ -653,20 +692,28 @@ def vacuum(db: Path, mode: str, *, force: bool = False,
 
 def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
           resolved_days: int | None = None, audit_days: int | None = DEFAULT_AUDIT_DAYS,
+          void_days: int | None = DEFAULT_VOID_DAYS,
+          not_scored_days: int | None = DEFAULT_NOT_SCORED_DAYS,
           dry_run: bool = False, batch: int = 2000, pause: float = 0.02,
           max_batches: int = 0, vacuum_mode: str = "none",
           force: bool = False, force_vacuum: bool = False) -> dict[str, Any]:
     if max_age_days < MIN_AGE_DAYS and not force:
         raise ValueError(f"--max-age-days below {MIN_AGE_DAYS} needs --force")
+    for name, value in (("void_days", void_days), ("not_scored_days", not_scored_days)):
+        if value is not None and value < MIN_AGE_DAYS and not force:
+            raise ValueError(f"--{name.replace('_', '-')} below {MIN_AGE_DAYS} needs --force")
     if not db.exists():
         raise FileNotFoundError(f"journal database not found: {db}")
     now = _now_ts()
     cutoff = now - max_age_days * 86400
     resolved_cutoff = now - resolved_days * 86400 if resolved_days else None
+    void_cutoff = now - void_days * 86400 if void_days else None
+    not_scored_cutoff = now - not_scored_days * 86400 if not_scored_days else None
     result: dict[str, Any] = {
         "db": str(db), "dry_run": dry_run, "at": _iso(now),
         "max_age_days": max_age_days, "resolved_days": resolved_days,
         "audit_days": audit_days, "cutoff": _iso(cutoff),
+        "void_days": void_days, "not_scored_days": not_scored_days,
     }
     conn = _connect(db, readonly=False)
     try:
@@ -675,6 +722,8 @@ def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
         result["before_file_mb"] = _mb(pages_before["pages"] * pages_before["page_size"])
         candidates = _count_candidates(conn, cutoff=cutoff, resolved_cutoff=resolved_cutoff,
                                        batch=batch)
+        void_candidates = _count_where(conn, *_void_where(void_cutoff))
+        not_scored_candidates = _count_where(conn, *_not_scored_where(not_scored_cutoff))
         per_row = before.get("bytes_per_row") or 0
         orphans = 0
         if _table_exists(conn, "signal_shadow_outcomes"):
@@ -687,20 +736,34 @@ def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
                 "SELECT COUNT(*) FROM audit_log WHERE ts < ?",
                 (now - audit_days * 86400,)).fetchone()[0]
         if dry_run:
+            planned = (candidates["unresolved"] + candidates["resolved"]
+                       + void_candidates + not_scored_candidates)
             result["plan"] = {
                 "signal_log_unresolved": candidates["unresolved"],
                 "signal_log_resolved": candidates["resolved"],
+                "signal_log_voided": void_candidates,
+                "signal_log_not_scored": not_scored_candidates,
                 "shadow_orphans": int(orphans),
                 "audit_rows": int(audit_candidates),
-                "est_freed_bytes": int((candidates["unresolved"] + candidates["resolved"])
-                                       * per_row),
-                "est_freed_mb": (None if not per_row
-                                 else _mb((candidates["unresolved"] + candidates["resolved"])
-                                          * per_row)),
+                "est_freed_bytes": int(planned * per_row),
+                "est_freed_mb": None if not per_row else _mb(planned * per_row),
                 "rows_scanned": before.get("rows"),
             }
             result["vacuum"] = {"mode": vacuum_mode, "ran": False, "reason": "dry-run"}
             return result
+        # Order matters: the two tiered classes go first so their rows are not counted
+        # twice by the age rule below, and every class keeps rows that carry an
+        # outcome — a resolved row is evidence at any age.
+        deleted_voided = 0
+        if void_cutoff is not None:
+            deleted_voided = _delete_batches(
+                conn, *_void_where(void_cutoff),
+                batch=batch, pause=pause, max_batches=max_batches)
+        deleted_not_scored = 0
+        if not_scored_cutoff is not None:
+            deleted_not_scored = _delete_batches(
+                conn, *_not_scored_where(not_scored_cutoff),
+                batch=batch, pause=pause, max_batches=max_batches)
         deleted_unresolved = _delete_batches(
             conn, f"s.ts < ? AND NOT {_RESOLVED}", (cutoff,),
             batch=batch, pause=pause, max_batches=max_batches)
@@ -735,12 +798,14 @@ def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
                     break
         _set_meta(conn, META_LAST_PRUNE, str(now))
         result["deleted"] = {
+            "signal_log_voided": deleted_voided,
+            "signal_log_not_scored": deleted_not_scored,
             "signal_log_unresolved": deleted_unresolved,
             "signal_log_resolved": deleted_resolved,
             "shadow_orphans": deleted_orphans,
             "audit_rows": deleted_audit,
-            "total": (deleted_unresolved + deleted_resolved + deleted_orphans
-                      + deleted_audit),
+            "total": (deleted_voided + deleted_not_scored + deleted_unresolved
+                      + deleted_resolved + deleted_orphans + deleted_audit),
         }
         result["before"] = before
         # Exact, not estimated: a delete moves pages to the freelist, so the delta is
@@ -750,7 +815,8 @@ def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
         result["file_freed_bytes"] = ((pages_after["free_pages"] - pages_before["free_pages"])
                                       * pages_after["page_size"])
         rows_before = int(before.get("rows") or 0)
-        deleted_signals = deleted_unresolved + deleted_resolved
+        deleted_signals = (deleted_voided + deleted_not_scored
+                           + deleted_unresolved + deleted_resolved)
         result["deleted_pct"] = (100.0 * deleted_signals / rows_before) if rows_before else 0.0
     finally:
         conn.close()
@@ -838,15 +904,19 @@ def _human_prune(payload: dict[str, Any]) -> str:
         plan = payload["plan"]
         size = ("size unknown (dbstat unavailable; a real run reports the exact delta)"
                 if plan.get("est_freed_mb") is None else f"≈ {plan['est_freed_mb']} MB")
-        return (f"dry run: would delete {plan['signal_log_unresolved']} unresolved + "
-                f"{plan['signal_log_resolved']} resolved signal_log rows, "
+        return (f"dry run: would delete {plan['signal_log_voided']} voided + "
+                f"{plan['signal_log_not_scored']} never-scored + "
+                f"{plan['signal_log_unresolved']} old unresolved + "
+                f"{plan['signal_log_resolved']} old resolved signal_log rows, "
                 f"{plan['shadow_orphans']} shadow orphans, {plan['audit_rows']} audit rows "
                 f"· {size}")
     deleted = payload["deleted"]
     before, after = payload["before"], payload["after"]
     lines = [f"deleted: {deleted['total']} rows "
-             f"({deleted['signal_log_unresolved']} unresolved, "
-             f"{deleted['signal_log_resolved']} resolved, "
+             f"({deleted['signal_log_voided']} voided, "
+             f"{deleted['signal_log_not_scored']} never-scored, "
+             f"{deleted['signal_log_unresolved']} old unresolved, "
+             f"{deleted['signal_log_resolved']} old resolved, "
              f"{deleted['shadow_orphans']} shadow orphans, "
              f"{deleted['audit_rows']} audit)",
              f"file: {payload.get('before_file_mb')} MB → {after['mb']} MB · signal_log "
@@ -881,6 +951,12 @@ def main(argv: list[str] | None = None) -> int:
     rep.set_defaults(func="report")
 
     prn = sub.add_parser("prune", parents=[common], help="delete dead rows, then vacuum")
+    prn.add_argument("--void-days", type=int, default=DEFAULT_VOID_DAYS,
+                     help=f"delete rows the journal already voided, older than N days "
+                          f"(default {DEFAULT_VOID_DAYS}; they can never resolve)")
+    prn.add_argument("--not-scored-days", type=int, default=DEFAULT_NOT_SCORED_DAYS,
+                     help=f"delete non-LONG rows, older than N days (default "
+                          f"{DEFAULT_NOT_SCORED_DAYS}; only LONG is ever scored)")
     prn.add_argument("--resolved-days", type=int, default=0,
                      help="also delete *resolved* signals older than this (0 = keep)")
     prn.add_argument("--dry-run", action="store_true")
@@ -914,6 +990,8 @@ def main(argv: list[str] | None = None) -> int:
             max_age_days=args.max_age_days,
             resolved_days=args.resolved_days or None,
             audit_days=args.audit_days or None,
+            void_days=args.void_days if args.void_days else None,
+            not_scored_days=args.not_scored_days if args.not_scored_days else None,
             dry_run=args.dry_run,
             batch=args.batch,
             pause=args.pause,

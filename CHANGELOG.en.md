@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+- **Two-tier prune: dead rows and never-scored rows (WP-2.5):** the old policy only
+  knew age and "has an outcome", so it kept two populations forever: (1) 110,552 rows
+  the system itself froze with a `void_reason` (`mark_orphaned`/`mark_void`) and
+  (2) 192,594 `EXIT` + 13,100 `NEUTRAL` rows that `resolve_symbol` never scores
+  (87.8% of the table, ~200 MB). `--void-days` (default 7) and `--not-scored-days`
+  (default 30) are new; neither deletes a row that carries an outcome, and both
+  thresholds are protected by `MIN_AGE_DAYS=7`. The execution order is deliberate so
+  no row is counted twice, and `deleted_pct` counts all three classes for the
+  `VACUUM` gate.
 - **The scan loop covers every timeframe (`NBX_SCAN_LOOP_TFS`):** it used to take
   one timeframe (`NBX_SCAN_LOOP_TF`, default `15m`), so `journal_scan` ran for
   `1h`/`4h`/`D` only when a browser opened those boards. Measured on the box: the
