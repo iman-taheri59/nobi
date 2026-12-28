@@ -4,6 +4,43 @@
 
 ## Unreleased
 
+- **The report separates the population that can be scored — "94% unresolved" was a
+  wrong denominator:** the 15m direction mix on the box (2026-12-28) was `EXIT`
+  192,594 (0 resolved), `NEUTRAL` 13,100 (0), `LONG` 13,738 (**13,663 = 99.5%**), and
+  inside the 6.9-day window 3,924 of 3,935. `resolve_symbol` only scores
+  `direction='LONG'`, but `journal_scan` journals every symbol on every bar; so a
+  percentage over all rows measures the scanner's emit mix, not the resolver's
+  health. The `resolution` block now counts `LONG` apart
+  (`long_rows`/`long_resolved`/`long_resolution_pct`), non-LONG rows land in
+  `not_scored`, and the `resolvable` bucket only sees LONG (a false 23,275 became a
+  real 11). Side effect: the "no pruning until resolution is fixed" condition has
+  expired — freeing disk now means deleting old `EXIT`/`NEUTRAL` rows, because no
+  metric reads them.
+- **The resolve window is per timeframe (WP-2.1/2.2 report fix):** the report
+  applied one number, `666`, to every timeframe, and was wrong in both directions.
+  A fresh box measurement (2026-12-28, `get_candles_ex(pair, tf, 1200)`): `15m` 666
+  bars (6.9 d), `1h` 1200 (50.0 d), `4h` 1200 (200.0 d), `D` 987 (2.7 y). So H3,
+  which needs 673 bars, is impossible on 15m **only** and is produced on
+  `1h`/`4h`/`D`; the report had been calling `1h` rows older than 6.9 days
+  unreachable and H3 unreachable on all three coarse timeframes too.
+  `RETENTION_BARS` plus `resolve_window_bars(tf)` replaced the single number and
+  every bucket now prints its `window_bars`. (`page` does work — the 666 comes from
+  two pages — but it is not a way around retention: Nobitex documents 7 days for
+  1/5/15/30m and clamps `countback` above 500 to 500.)
+- **Outcome resolution: every timeframe, and honesty about what the source cannot
+  give (WP-2.1/2.2):** three defects with one root cause were measured on the box
+  journal. (1) The scheduled loop only ever called `journal_resolve("15m")`, so 273
+  rows on `1h`/`4h`/`D` produced **zero** outcomes in two months; the journal now
+  reports which timeframes have rows waiting and all of them are resolved. (2) The
+  venue retains ~666 fifteen-minute bars while H3 needs 673, so H3 on 15m was
+  **structurally impossible** and nobody knew (13,633 H1, 11,489 H2, zero H3 across
+  60 days). `horizon_reachable()` now computes that, unreachable horizons are skipped
+  and one warning per timeframe/window says why. (3) Rows older than the venue's
+  window are no longer left "pending": `mark_orphaned()` freezes them with
+  `void_reason='beyond-retention'` — but only rows with **no** resolved outcome; a
+  row that already has H1/H2 is evidence and stays. Side effect: the `pending` query
+  no longer scans 205,457 rows every five minutes. The maintenance report uses the
+  measured 666-bar window (not the requested 1200) and prints `h3_reachable`.
 - **The report now counts *why* a row is unresolved (WP-2.1/2.2 groundwork):** on the
   box 94% of signals had no resolved outcome, and a resolution percentage alone does
   not say why. The `resolution` block in `report` puts every unresolved row in
@@ -12,7 +49,8 @@
   row's bar is older than the resolver's 1200-candle window — this is the `orphaned`
   population that is silent today), `resolvable` (horizon matured and the bar is
   still inside the window — a scheduling defect) and `too_young` (H3 not matured).
-  The resolve window is printed per timeframe (15m: 12.5 days, 1h: 50, 4h: 200),
+  The resolve window is printed per timeframe (15m: 6.9 days = 666 bars, 1h: 50,
+  4h: 200, D: 987 bars),
   because a resolution percentage without a window misleads. The horizon table is
   duplicated so the script stays standalone; a test asserts it matches
   `journal.HORIZONS` and `journal.TF_SECONDS`.

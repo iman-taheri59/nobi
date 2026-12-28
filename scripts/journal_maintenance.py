@@ -98,10 +98,35 @@ _RESOLVED = ("EXISTS (SELECT 1 FROM signal_outcomes o "
 HORIZONS = {"H1": 3_600, "H2": 86_400, "H3": 7 * 86_400}
 TF_SECONDS = {"15m": 900, "1h": 3_600, "4h": 14_400, "D": 86_400}
 
-#: `main.journal_resolve` fetches this many candles per symbol and timeframe, so a
-#: signal whose bar is older than `RESOLVE_BARS * step` can never be resolved: its
-#: bar is outside every window the resolver will ever ask for.
-RESOLVE_BARS = 1_200
+#: Bars a resolve pass asks for: `main.journal_resolve` calls
+#: `get_candles_ex(symbol, timeframe, 1200)` for every timeframe.
+FETCH_BARS = 1200
+
+#: Bars the venue actually serves per timeframe — **measured on the box 2026-12-28** by
+#: asking for `FETCH_BARS` and reading back how many arrived and how far they reach:
+#:
+#:   15m    666 bars     6.9 d   Nobitex documents 7 days for 1/5/15/30m; 666 is under it
+#:   1h    1200 bars    50.0 d   equals the request, so the venue holds *at least* this
+#:   4h    1200 bars   200.0 d   same: the request is the binding limit, not the venue
+#:   D      987 bars     2.7 y   the venue's own end of history for BTCIRT
+#:
+#: One window for every timeframe was wrong in **both** directions: it called 1h rows
+#: older than 6.9 days unreachable (1h reaches back 50) and it called H3 unreachable on
+#: 1h/4h/D (673 bars is a third of the 1h window, so H3 is produced there). Only 15m
+#: binds, and it binds by 7 bars — that is the whole finding, and it is invisible if the
+#: number is shared.
+RETENTION_BARS = {"15m": 666, "1h": 1200, "4h": 1200, "D": 987}
+
+
+def resolve_window_bars(timeframe: str) -> int:
+    """Bars one resolve pass can see for ``timeframe``: requested, capped by retention."""
+    return min(FETCH_BARS, RETENTION_BARS.get(timeframe, FETCH_BARS))
+
+#: The only direction `journal.resolve_symbol` scores, because only a LONG has a
+#: tradeable R. Every other row is journalled for research and never resolved; a
+#: percentage computed over all of them measures the scanner's emit mix, not the
+#: resolver's health.
+SCOREABLE_DIRECTION = "LONG"
 
 #: `journal.signal_evidence` — the view the resolver selects from — hides IRT rows
 #: whose `price_contract` is NULL or anything else. A row hidden there is invisible
@@ -289,87 +314,122 @@ def _signal_log_stats(conn: sqlite3.Connection, max_age_days: int,
 def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[str, Any]:
     """Why the unresolved rows are unresolved — measured, per timeframe.
 
-    Three causes, and they need three different fixes, so they are counted apart:
+    Four causes, four different fixes, so they are counted apart:
 
     ``hidden_by_view``  the row is IRT but its `price_contract` is not the current
                         contract, so `signal_evidence` hides it from `resolve_symbol`
                         forever. No amount of waiting helps.
-    ``beyond_window``   the row's bar is older than the resolver's candle window
-                        (`RESOLVE_BARS`), so the bar can never be in the dataframe
-                        again. This is WP-2.1's `orphaned` population, and today it
-                        is silent.
-    ``resolvable``      the horizon has matured and the bar is still inside the
-                        window: these are the rows the resolve loop should be filling.
-                        A large number here is a scheduling/latency defect, not math.
-    ``too_young``       the horizon has not matured yet. Correct behaviour, not a bug.
+    ``beyond_window``   the row's bar is older than what this timeframe actually gets
+                        (`resolve_window_bars`: 666 bars of 15m, 1200 of 1h/4h, 987 of
+                        D), so it can never be in a dataframe again. This is WP-2.1's
+                        `orphaned` population.
+    ``resolvable``      some horizon can still be filled: the row is inside the
+                        window and old enough for at least H1. A large number here is
+                        a scheduling defect, not math.
+    ``too_young``       not even H1's few bars have elapsed. Correct behaviour.
+    ``not_scored``      the row's direction is not LONG. `resolve_symbol` only scores
+                        ``direction='LONG'`` (only a LONG has a tradeable R), so these
+                        rows are not late, they are never scored — 87.8% of the box
+                        journal's 15m rows were `EXIT` and 6.0% `NEUTRAL`, against
+                        6.3% `LONG`.
+
+    The last bucket is why the headline percentage has to be read against the LONG
+    population and nothing else. On the box (2026-12-28) 94% of rows had no resolved
+    outcome, which looked like a resolver defect; 99.5% of the `LONG` rows were in
+    fact resolved, and inside the 6.9-day window 3,924 of 3,935. A "resolution rate"
+    over every row measures how often the scanner emits non-tradeable rows, not how
+    healthy the resolver is.
+
+    "Resolvable" deliberately does **not** mean "H3 is reachable": on 15m the venue
+    serves 666 bars and H3 needs 673, so an H3-based band would be empty and would
+    hide the rows whose H1/H2 are still obtainable. On 1h/4h/D the same question
+    answers *yes* (673 bars fits inside 1200/1200/987), which is why the window is
+    per-timeframe and `h3_reachable` is reported next to it instead of being folded
+    into the buckets: it is a fact about the source, not about the rows.
     """
     now = now or _now_ts()
     if not _table_exists(conn, "signal_log"):
         return {"present": False}
+
+    def bucket_template() -> dict[str, Any]:
+        return {"rows": 0, "resolved": 0, "hidden_by_view": 0, "too_young": 0,
+                "beyond_window": 0, "resolvable": 0, "not_scored": 0,
+                "long_rows": 0, "long_resolved": 0}
+
     per_tf: dict[str, dict[str, Any]] = {}
-    # Each unresolved row lands in exactly one bucket: the rows the resolver cannot
-    # even see are counted separately, because their fix is a data repair rather than
-    # a scheduling or window change.
+    for row in conn.execute(
+            "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log GROUP BY timeframe"):
+        per_tf[row["tf"]] = {**bucket_template(), "rows": int(row["n"])}
+    for row in conn.execute(
+            "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log s "
+            f"WHERE {_RESOLVED} GROUP BY timeframe"):
+        per_tf.setdefault(row["tf"], bucket_template())["resolved"] = int(row["n"])
+    # The population a resolution rate can honestly be computed over. Rows in any
+    # other direction are journalled for research and never get an outcome.
+    for row in conn.execute(
+            "SELECT timeframe AS tf, COUNT(*) AS n, "
+            f"       SUM(CASE WHEN {_RESOLVED} THEN 1 ELSE 0 END) AS resolved "
+            "FROM signal_log s WHERE s.direction='LONG' GROUP BY timeframe"):
+        bucket = per_tf.setdefault(row["tf"], bucket_template())
+        bucket["long_rows"] = int(row["n"])
+        bucket["long_resolved"] = int(row["resolved"] or 0)
+    for row in conn.execute(
+            "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log WHERE symbol LIKE "
+            "'%IRT' AND (price_contract IS NULL OR price_contract != ?) GROUP BY timeframe",
+            (IRT_PRICE_CONTRACT,)):
+        per_tf.setdefault(row["tf"], bucket_template())["hidden_by_view"] = int(row["n"])
+
+    # Every unresolved row the resolver can actually see lands in exactly one timing
+    # bucket; the rows it cannot see at all are the `hidden_by_view` column.
     pending = conn.execute(
-        "SELECT timeframe AS tf, ts AS ts FROM signal_log s "
+        "SELECT timeframe AS tf, ts AS ts, direction AS dir FROM signal_log s "
         f"WHERE NOT {_RESOLVED} AND NOT (s.symbol LIKE '%IRT' "
         "AND (s.price_contract IS NULL OR s.price_contract != ?))",
         (IRT_PRICE_CONTRACT,)).fetchall()
-    totals = conn.execute(
-        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log GROUP BY timeframe").fetchall()
-    resolved_by_tf = conn.execute(
-        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log s "
-        f"WHERE {_RESOLVED} GROUP BY timeframe").fetchall()
-    for row in totals:
-        per_tf[row["tf"]] = {"rows": int(row["n"]), "resolved": 0, "hidden_by_view": 0,
-                             "too_young": 0, "beyond_window": 0, "resolvable": 0}
-    for row in resolved_by_tf:
-        per_tf.setdefault(row["tf"], {"rows": 0, "resolved": 0, "hidden_by_view": 0,
-                                      "too_young": 0, "beyond_window": 0,
-                                      "resolvable": 0})["resolved"] = int(row["n"])
-    youngest_horizon = max(HORIZONS.values())
     for row in pending:
-        tf = row["tf"]
-        bucket = per_tf.setdefault(tf, {"rows": 0, "resolved": 0, "hidden_by_view": 0,
-                                        "too_young": 0, "beyond_window": 0,
-                                        "resolvable": 0})
-        step = TF_SECONDS.get(tf, 900)
-        age = now - int(row["ts"])
-        if age < youngest_horizon:
+        bucket = per_tf.setdefault(row["tf"], bucket_template())
+        if row["dir"] != SCOREABLE_DIRECTION:
+            # Not a timing question at all: it will never be scored, so its age is
+            # irrelevant and counting it as "resolvable" inflates a defect that is
+            # not there.
+            bucket["not_scored"] += 1
+            continue
+        step = TF_SECONDS.get(row["tf"], 900)
+        age_bars = (now - int(row["ts"])) // step
+        min_bars = max(1, round(min(HORIZONS.values()) / step))
+        if age_bars < min_bars:
             bucket["too_young"] += 1
-        elif age >= RESOLVE_BARS * step:
+        elif age_bars >= resolve_window_bars(row["tf"]):
             bucket["beyond_window"] += 1
         else:
             bucket["resolvable"] += 1
-    hidden = conn.execute(
-        "SELECT COUNT(*) FROM signal_log WHERE symbol LIKE '%IRT' "
-        "AND (price_contract IS NULL OR price_contract != ?)", (IRT_PRICE_CONTRACT,)
-    ).fetchone()[0]
-    # Attribute the hidden rows to their timeframe as well: a bug that hides one
-    # timeframe and not another is a different bug from one that hides all of them.
-    hidden_by_tf = conn.execute(
-        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log WHERE symbol LIKE '%IRT' "
-        "AND (price_contract IS NULL OR price_contract != ?) GROUP BY timeframe",
-        (IRT_PRICE_CONTRACT,)).fetchall()
-    for row in hidden_by_tf:
-        per_tf.setdefault(row["tf"], {"rows": 0, "resolved": 0, "hidden_by_view": 0,
-                                      "too_young": 0, "beyond_window": 0,
-                                      "resolvable": 0})["hidden_by_view"] = int(row["n"])
+
     by_horizon = {r["horizon_key"]: int(r["n"]) for r in conn.execute(
         "SELECT horizon_key, COUNT(*) AS n FROM signal_outcomes GROUP BY horizon_key")}
     by_tf = []
     for tf in sorted(per_tf, key=lambda k: -per_tf[k]["rows"]):
         bucket = dict(per_tf[tf])
+        step = TF_SECONDS.get(tf, 900)
         bucket["tf"] = tf
-        bucket["window_days"] = round(RESOLVE_BARS * TF_SECONDS.get(tf, 900) / 86400, 1)
+        window = resolve_window_bars(tf)
+        bucket["window_bars"] = window
+        bucket["window_days"] = round(window * step / 86400, 1)
+        bucket["h3_bars_needed"] = max(1, round(HORIZONS["H3"] / step)) + 1
+        bucket["h3_reachable"] = bucket["h3_bars_needed"] <= window
+        bucket["long_resolution_pct"] = (
+            round(100 * bucket["long_resolved"] / bucket["long_rows"], 1)
+            if bucket["long_rows"] else None)
         by_tf.append(bucket)
+    hidden = sum(b["hidden_by_view"] for b in by_tf)
     return {
         "present": True,
         "by_horizon": by_horizon,
         "by_timeframe": by_tf,
         "hidden_by_view": int(hidden),
         "price_contract_expected": IRT_PRICE_CONTRACT,
-        "resolve_window_bars": RESOLVE_BARS,
+        "scoreable_direction": SCOREABLE_DIRECTION,
+        "fetch_bars": FETCH_BARS,
+        "retention_bars": dict(RETENTION_BARS),
     }
 
 
@@ -722,13 +782,18 @@ def _human_report(payload: dict[str, Any]) -> str:
         if resolution.get("present"):
             lines.append("  resolution:")
             for bucket in resolution["by_timeframe"]:
+                rate = bucket["long_resolution_pct"]
                 lines.append(
-                    f"    {bucket['tf']:>4s} {bucket['rows']:>8d} rows · "
-                    f"{bucket['resolved']:>7d} resolved · hidden-by-view "
-                    f"{bucket['hidden_by_view']:>6d} · beyond-window "
-                    f"{bucket['beyond_window']:>6d} · resolvable-now "
-                    f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>6d}"
-                    f"  (window {bucket['window_days']}d)")
+                    f"    {bucket['tf']:>4s} {bucket['rows']:>8d} rows · LONG "
+                    f"{bucket['long_rows']:>7d}: {bucket['long_resolved']:>7d} resolved "
+                    f"({'n/a' if rate is None else f'{rate}%'}) · not-scored "
+                    f"{bucket['not_scored']:>7d} · hidden-by-view "
+                    f"{bucket['hidden_by_view']:>5d} · beyond-window "
+                    f"{bucket['beyond_window']:>5d} · resolvable-now "
+                    f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>5d}"
+                    f"  (window {bucket['window_days']}d = {bucket['window_bars']} bars, "
+                    f"H3 needs {bucket['h3_bars_needed']} bars: "
+                    f"{'reachable' if bucket['h3_reachable'] else 'UNREACHABLE'})")
             lines.append(f"    by horizon: {resolution['by_horizon'] or 'none'}")
         buckets = journal.get("by_month") or []
         if buckets:

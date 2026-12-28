@@ -347,10 +347,10 @@ def test_horizon_constants_match_the_app() -> None:
 
 def test_unresolved_rows_are_bucketed_by_cause(db: Path) -> None:
     conn = journal.connect(db)
-    # 15m: the resolver's 1200-bar window is 12.5 days.
-    young = _signal(conn, ts=_now() - 2 * DAY, symbol="YOUNGIRT")          # H3 not matured
-    resolvable = _signal(conn, ts=_now() - 9 * DAY, symbol="READYIRT")     # 7d..12.5d
-    beyond = _signal(conn, ts=_now() - 40 * DAY, symbol="OLDIRT")          # past the window
+    # 15m: the venue serves 666 bars, so the window is ~6.9 days.
+    young = _signal(conn, ts=_now() - 600, symbol="YOUNGIRT")              # under H1
+    resolvable = _signal(conn, ts=_now() - 3 * DAY, symbol="READYIRT")     # inside 6.9d
+    beyond = _signal(conn, ts=_now() - 40 * DAY, symbol="OLDIRT")          # past 6.9d
     conn.execute("UPDATE signal_log SET price_contract=? WHERE symbol LIKE '%IRT'",
                  (jm.IRT_PRICE_CONTRACT,))
     conn.commit()
@@ -363,10 +363,16 @@ def test_unresolved_rows_are_bucketed_by_cause(db: Path) -> None:
     assert bucket["resolvable"] == 1
     assert bucket["beyond_window"] == 1
     assert bucket["hidden_by_view"] == 0
-    assert bucket["window_days"] == pytest.approx(12.5)
+    assert bucket["window_days"] == pytest.approx(6.9, abs=0.1)
+    assert bucket["window_bars"] == 666
+    # 15m H3 needs 673 bars and the venue serves 666: unreachable, and the report
+    # has to say so rather than presenting an empty band as good news.
+    assert bucket["h3_reachable"] is False
+    assert bucket["h3_bars_needed"] == 673
     assert bucket["rows"] == 3
     assert (bucket["too_young"] + bucket["resolvable"] + bucket["beyond_window"]
-            + bucket["resolved"] + bucket["hidden_by_view"]) == bucket["rows"]
+            + bucket["not_scored"] + bucket["resolved"]
+            + bucket["hidden_by_view"]) == bucket["rows"]
     assert young and resolvable and beyond          # ids are only used to build the rows
 
 
@@ -377,7 +383,7 @@ def test_rows_the_evidence_view_hides_are_counted_apart(db: Path) -> None:
     matter how long the loop runs — a data repair, not a scheduling change.
     """
     conn = journal.connect(db)
-    _signal(conn, ts=_now() - 9 * DAY, symbol="LEGACYIRT")     # price_contract NULL
+    _signal(conn, ts=_now() - 6 * DAY, symbol="LEGACYIRT")     # price_contract NULL
     hidden_row = _signal(conn, ts=_now() - 40 * DAY, symbol="LEGACY2IRT")
     assert hidden_row
     conn.commit()
@@ -395,7 +401,7 @@ def test_rows_the_evidence_view_hides_are_counted_apart(db: Path) -> None:
 
 def test_horizon_counts_are_reported(db: Path) -> None:
     conn = journal.connect(db)
-    sid = _signal(conn, ts=_now() - 9 * DAY, symbol="BOTHIRT")
+    sid = _signal(conn, ts=_now() - 6 * DAY, symbol="BOTHIRT")
     _outcome(conn, sid, resolved=True, horizon="H1")
     _outcome(conn, sid, resolved=True, horizon="H3")
     conn.commit()
@@ -404,5 +410,68 @@ def test_horizon_counts_are_reported(db: Path) -> None:
     block = jm.report(db)["resolution"]
 
     assert block["by_horizon"] == {"H1": 1, "H3": 1}
-    assert block["resolve_window_bars"] == 1200
+    assert block["fetch_bars"] == 1200
+    assert block["retention_bars"] == {"15m": 666, "1h": 1200, "4h": 1200, "D": 987}
     assert block["price_contract_expected"] == jm.IRT_PRICE_CONTRACT
+
+
+def test_the_resolve_window_is_per_timeframe_not_one_number_for_all(db: Path) -> None:
+    """Only 15m gets 6.9 days: 1h reaches 50, 4h 200, D 2.7 years (box, 2026-12-28).
+
+    Sharing one 666-bar window across every timeframe was wrong in both directions:
+    it classified 1h rows older than 6.9 days as unreachable (1h still serves them)
+    and it reported H3 as unreachable on 1h/4h/D (673 bars is a third of the 1h
+    window). A single number hides both errors, so both are pinned here.
+    """
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 20 * DAY, symbol="H1OLDMID", timeframe="1h")    # 480 bars
+    _signal(conn, ts=_now() - 80 * DAY, symbol="H1FAROLD", timeframe="1h")    # 1920 bars
+    _signal(conn, ts=_now() - 400 * DAY, symbol="DDEEP", timeframe="D")       # 400 bars
+    conn.commit()
+    conn.close()
+
+    block = jm.report(db)["resolution"]
+    buckets = {b["tf"]: b for b in block["by_timeframe"]}
+
+    assert buckets["1h"]["window_bars"] == 1200
+    assert buckets["1h"]["window_days"] == pytest.approx(50.0, abs=0.2)
+    assert buckets["1h"]["resolvable"] == 1        # 20 days: still inside 50
+    assert buckets["1h"]["beyond_window"] == 1     # 80 days: past the window
+    assert buckets["1h"]["h3_reachable"] is True
+
+    assert buckets["D"]["window_bars"] == 987
+    assert buckets["D"]["resolvable"] == 1
+    assert buckets["D"]["h3_reachable"] is True
+
+    # No 15m rows in this fixture, so 15m is checked through the window itself: it is
+    # the one timeframe where 672 bars after the signal (673 with it) cannot be served.
+    assert jm.resolve_window_bars("15m") == 666
+    assert jm.resolve_window_bars("1h") == 1200
+    assert jm.resolve_window_bars("1m") == 1200     # unmeasured: falls back to the request
+    assert jm.resolve_window_bars("15m") < 673
+
+
+def test_rows_that_are_never_scored_are_not_called_resolvable(db: Path) -> None:
+    """`resolve_symbol` only scores LONG, so a NEUTRAL/EXIT row is not "late".
+
+    On the box (2026-12-28) 87.8% of the 15m rows were `EXIT` and 6.0% `NEUTRAL`
+    against 6.3% `LONG`; counting the first two as `resolvable` produced a 23,275-row
+    "scheduling defect" that did not exist (the real number was 11) and made a 99.5%
+    LONG resolution rate look like 6%.
+    """
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 2 * DAY, symbol="LONGMID")
+    for sym, direction in (("EXITMID", "EXIT"), ("NEUTRALMID", "NEUTRAL")):
+        conn.execute(
+            "INSERT INTO signal_log(ts, symbol, timeframe, direction, composite) "
+            "VALUES (?,?,?,?,?)", (_now() - 2 * DAY, sym, "15m", direction, 1.0))
+    conn.commit()
+    conn.close()
+
+    bucket = {b["tf"]: b for b in jm.report(db)["resolution"]["by_timeframe"]}["15m"]
+
+    assert bucket["not_scored"] == 2
+    assert bucket["resolvable"] == 1        # only the LONG row is a real candidate
+    assert bucket["long_rows"] == 1
+    assert bucket["long_resolution_pct"] == 0.0
+    assert jm.SCOREABLE_DIRECTION == "LONG"
