@@ -35,6 +35,15 @@ CREATE TABLE IF NOT EXISTS scan_candidates (
 );
 CREATE INDEX IF NOT EXISTS ix_candidates_cycle_state ON scan_candidates(scan_cycle_id,state);
 CREATE INDEX IF NOT EXISTS ix_candidates_symbol_time ON scan_candidates(symbol,timeframe,created_at DESC);
+-- NOT optional. `scan_candidates.signal_id` is a foreign key with ON DELETE SET
+-- NULL, and `PRAGMA foreign_keys=ON` makes SQLite look for children on every
+-- deleted parent *and* again to apply the SET NULL. Without this index both
+-- lookups are a full table scan of `scan_candidates`, so pruning the journal
+-- costs one scan of the whole candidate table per deleted signal. Measured on
+-- the live box (2026-12-28): 5,882 signal rows pruned in eleven minutes of a
+-- saturated core, reading 456 GB through the page cache — the query plan was
+-- `SEARCH signal_log USING INDEX ix_signal_ts`, so the cost was entirely here.
+CREATE INDEX IF NOT EXISTS ix_candidates_signal ON scan_candidates(signal_id);
 CREATE TABLE IF NOT EXISTS gate_verdict_reasons (
  candidate_id INTEGER NOT NULL, reason_code TEXT NOT NULL,
  reason_group TEXT NOT NULL, ordinal INTEGER NOT NULL, evidence TEXT,

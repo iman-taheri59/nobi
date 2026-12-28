@@ -594,3 +594,93 @@ def test_prune_refuses_a_tier_below_the_floor_without_force(db: Path, kwargs) ->
     """Same rule as `--max-age-days`: a typo must not delete more than intended."""
     with pytest.raises(ValueError):
         jm.prune(db, dry_run=True, vacuum_mode="none", **kwargs)
+
+
+# --- WP-2.6: the prune was slow for a reason that had nothing to do with the prune --
+#
+# On the live box (2026-12-28) a real run deleted 5,882 rows in eleven minutes of a
+# saturated core and 456 GB of page-cache reads, while the query plan showed
+# `SEARCH signal_log USING INDEX ix_signal_ts` — i.e. the delete's own predicate was
+# fine. The cost was `scan_candidates.signal_id`: a foreign key with ON DELETE SET
+# NULL and no index. `PRAGMA foreign_keys=ON` looks for children on every parent
+# delete *and* again to apply the SET NULL, and without that index both lookups are a
+# full scan of the candidate table. So the schema is the thing that needs pinning.
+
+def test_scan_candidates_foreign_key_is_indexed(tmp_path: Path) -> None:
+    """A foreign key without a covering index turns every parent delete into a scan."""
+    import signal_cycles
+
+    path = tmp_path / "cycles.db"
+    conn = journal.connect(path)
+    signal_cycles.ensure(conn)
+
+    indexed = set()
+    for row in conn.execute("PRAGMA index_list(scan_candidates)"):
+        for col in conn.execute(f"PRAGMA index_info({row[1]})"):
+            # First column of the index — a composite index whose *later* column is
+            # signal_id does not help the FK lookup at all.
+            if col[0] == 0:
+                indexed.add(col[2])
+
+    # And prove SQLite actually uses it rather than trusting the name.
+    plan = " ".join(str(r[3]) for r in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM scan_candidates WHERE signal_id = 1"))
+    conn.close()
+
+    assert "signal_id" in indexed
+    # `SEARCH ... USING COVERING INDEX ix_candidates_signal (signal_id=?)` — the
+    # assertion is on the access path, not on the index's name: a plan that says
+    # `SCAN scan_candidates` is the bug this test exists to catch.
+    assert "ix_candidates_signal" in plan
+    assert "SCAN scan_candidates" not in plan
+
+
+def test_deleting_a_signal_clears_the_candidate_link_but_keeps_the_candidate(
+        db: Path) -> None:
+    """The FK is SET NULL, not CASCADE: the scan evidence outlives the signal row."""
+    import signal_cycles
+
+    conn = journal.connect(db)
+    signal_cycles.ensure(conn)
+    signal_id = _row(conn, ts=_now() - 10 * DAY, symbol="LINKED",
+                     void_reason="beyond-retention")
+    cycle = signal_cycles.new_id()
+    conn.execute(
+        "INSERT INTO scan_cycles(id, timeframe, origin, status, started_at, "
+        "engine_version, config_hash) VALUES (?,?,?,?,?,?,?)",
+        (cycle, "15m", "scan", "completed", _now() - 10 * DAY, "test", "cfg"))
+    conn.execute(
+        "INSERT INTO scan_candidates(scan_cycle_id, symbol, timeframe, state, "
+        "signal_id, created_at) VALUES (?,?,?,?,?,?)",
+        (cycle, "LINKED", "15m", "emitted", signal_id, _now() - 10 * DAY))
+    conn.commit()
+    conn.close()
+
+    jm.prune(db, dry_run=False, vacuum_mode="none")
+
+    conn = journal.connect(db)
+    assert conn.execute("SELECT count(*) FROM signal_log").fetchone()[0] == 0
+    left = conn.execute(
+        "SELECT signal_id FROM scan_candidates WHERE symbol='LINKED'").fetchall()
+    conn.close()
+    assert len(left) == 1 and left[0][0] is None
+
+
+def test_delete_batches_resume_instead_of_restarting(db: Path, capsys) -> None:
+    """Every batch continues above the last deleted id, so total work is one pass."""
+    conn = journal.connect(db)
+    for i in range(25):
+        _row(conn, ts=_now() - 30 * DAY, symbol=f"BULK{i:03d}",
+             void_reason="beyond-retention")
+    conn.commit()
+
+    total = jm._delete_batches(
+        conn, "s.ts < ? AND s.void_reason IS NOT NULL", (_now() - 7 * DAY,),
+        batch=10, pause=0.0, max_batches=0, label="voided", progress_every=0.0)
+
+    assert total == 25
+    # Three batches of 10/10/5, then the empty probe that ends the loop.
+    err = capsys.readouterr().err
+    assert "[prune] voided: done, 25 rows in 3 batches" in err
+    assert conn.execute("SELECT count(*) FROM signal_log").fetchone()[0] == 0
+    conn.close()

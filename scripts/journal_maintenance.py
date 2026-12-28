@@ -563,24 +563,51 @@ def _count_where(conn: sqlite3.Connection, where: str, params: tuple) -> int:
 
 
 def _delete_batches(conn: sqlite3.Connection, where: str, params: tuple,
-                    *, batch: int, pause: float, max_batches: int) -> int:
-    """Delete in committed batches so a live service never waits on one long lock."""
+                    *, batch: int, pause: float, max_batches: int,
+                    label: str = "signal_log", progress_every: float = 15.0) -> int:
+    """Delete in committed batches, resuming each batch where the last one stopped.
+
+    Keyset, not restart-from-scratch: `AND s.id > ?` with the last deleted id means
+    the next batch never re-walks what the previous one walked. The earlier version
+    re-ran the same filtered SELECT from the beginning every time, which is the
+    difference between one pass over the table and one pass per batch.
+
+    Progress goes to stderr every `progress_every` seconds. This is not cosmetic:
+    on 2026-12-28 a run sat silent for eleven minutes and the only way to tell it
+    apart from a hung process was `/proc/<pid>/io`. stdout stays reserved for the
+    `--json` payload.
+    """
     total = 0
     batches = 0
+    last_id = 0
+    started = time.time()
+    reported = started
     while True:
         if max_batches and batches >= max_batches:
             break
-        statement = ("DELETE FROM signal_log WHERE id IN ("
-                     f"SELECT s.id FROM signal_log s WHERE {where} LIMIT ?)")
-        cur = conn.execute(statement, (*params, batch))
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        rows = conn.execute(
+            f"SELECT s.id FROM signal_log s WHERE {where} AND s.id > ? ORDER BY s.id LIMIT ?",
+            (*params, last_id, batch)).fetchall()
+        if not rows:
+            break
+        ids = [int(r[0]) for r in rows]
+        last_id = ids[-1]
+        conn.executemany("DELETE FROM signal_log WHERE id = ?", [(i,) for i in ids])
         conn.commit()
-        total += deleted
+        total += len(ids)
         batches += 1
-        if deleted < batch:
+        now = time.time()
+        if now - reported >= progress_every:
+            reported = now
+            print(f"[prune] {label}: {total} rows, {batches} batches, "
+                  f"{now - started:.0f}s", file=sys.stderr, flush=True)
+        if len(ids) < batch:
             break
         if pause:
             time.sleep(pause)
+    if total:
+        print(f"[prune] {label}: done, {total} rows in {batches} batches, "
+              f"{time.time() - started:.1f}s", file=sys.stderr, flush=True)
     return total
 
 
@@ -758,20 +785,24 @@ def prune(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
         if void_cutoff is not None:
             deleted_voided = _delete_batches(
                 conn, *_void_where(void_cutoff),
-                batch=batch, pause=pause, max_batches=max_batches)
+                batch=batch, pause=pause, max_batches=max_batches,
+                label="voided")
         deleted_not_scored = 0
         if not_scored_cutoff is not None:
             deleted_not_scored = _delete_batches(
                 conn, *_not_scored_where(not_scored_cutoff),
-                batch=batch, pause=pause, max_batches=max_batches)
+                batch=batch, pause=pause, max_batches=max_batches,
+                label="never-scored")
         deleted_unresolved = _delete_batches(
             conn, f"s.ts < ? AND NOT {_RESOLVED}", (cutoff,),
-            batch=batch, pause=pause, max_batches=max_batches)
+            batch=batch, pause=pause, max_batches=max_batches,
+            label="unresolved")
         deleted_resolved = 0
         if resolved_cutoff is not None:
             deleted_resolved = _delete_batches(
                 conn, f"s.ts < ? AND {_RESOLVED}", (resolved_cutoff,),
-                batch=batch, pause=pause, max_batches=max_batches)
+                batch=batch, pause=pause, max_batches=max_batches,
+                label="resolved")
         deleted_orphans = 0
         if orphans and _table_exists(conn, "signal_shadow_outcomes"):
             while True:
