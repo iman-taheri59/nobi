@@ -2,7 +2,7 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
-## Unreleased
+## 3.3.2
 
 - **The archive watchdog's memory: 195 MB to 20 MB (WP-2.9):** the watchdog timer
   runs 96 times a day and almost never has anything to say, but it imported `notify`
