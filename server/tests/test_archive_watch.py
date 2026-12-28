@@ -110,13 +110,14 @@ def test_the_health_block_never_raises(tmp_path: Path, monkeypatch) -> None:
 def _sent(monkeypatch) -> list[str]:
     sent: list[str] = []
 
-    async def fake_send(text: str, **_kw):
+    # Synchronous on purpose: `_send` is the boundary that owns the asyncio.run
+    # internally, so a fake that is a coroutine would never be awaited.
+    def fake_send(text: str, **_kw):
         sent.append(text)
         return {"ok": True}
 
-    monkeypatch.setattr(archive_watchdog.notify, "send", fake_send)
-    monkeypatch.setattr(archive_watchdog.errorlog, "capture",
-                        lambda **_kw: {"ok": True})
+    monkeypatch.setattr(archive_watchdog, "_send", fake_send)
+    monkeypatch.setattr(archive_watchdog, "_capture", lambda **_kw: {"ok": True})
     return sent
 
 
@@ -164,16 +165,16 @@ def test_a_healthy_archive_sends_nothing(tmp_path: Path, monkeypatch) -> None:
 
 def test_a_broken_channel_does_not_stop_the_check(tmp_path: Path, monkeypatch) -> None:
     """Telegram being down must not hide the fact that the archive is down."""
-    async def boom(*_a, **_kw):
+    def boom(*_a, **_kw):
         raise RuntimeError("telegram down")
 
     captured: list[dict] = []
-    monkeypatch.setattr(archive_watchdog.notify, "send", boom)
+    monkeypatch.setattr(archive_watchdog, "_send", boom)
     def capture(**kw):
         captured.append(kw)
         return {"ok": True}
 
-    monkeypatch.setattr(archive_watchdog.errorlog, "capture", capture)
+    monkeypatch.setattr(archive_watchdog, "_capture", capture)
     root = tmp_path / "archive"
     _day(root, "2026-12-28")
     out = archive_watchdog.run(root=root, state_path=tmp_path / "watch.json", now=NOW)
