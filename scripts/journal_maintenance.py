@@ -122,6 +122,12 @@ def resolve_window_bars(timeframe: str) -> int:
     """Bars one resolve pass can see for ``timeframe``: requested, capped by retention."""
     return min(FETCH_BARS, RETENTION_BARS.get(timeframe, FETCH_BARS))
 
+#: The only direction `journal.resolve_symbol` scores, because only a LONG has a
+#: tradeable R. Every other row is journalled for research and never resolved; a
+#: percentage computed over all of them measures the scanner's emit mix, not the
+#: resolver's health.
+SCOREABLE_DIRECTION = "LONG"
+
 #: `journal.signal_evidence` — the view the resolver selects from — hides IRT rows
 #: whose `price_contract` is NULL or anything else. A row hidden there is invisible
 #: to `resolve_symbol`, so it can never gain an outcome.
@@ -321,6 +327,18 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
                         window and old enough for at least H1. A large number here is
                         a scheduling defect, not math.
     ``too_young``       not even H1's few bars have elapsed. Correct behaviour.
+    ``not_scored``      the row's direction is not LONG. `resolve_symbol` only scores
+                        ``direction='LONG'`` (only a LONG has a tradeable R), so these
+                        rows are not late, they are never scored — 87.8% of the box
+                        journal's 15m rows were `EXIT` and 6.0% `NEUTRAL`, against
+                        6.3% `LONG`.
+
+    The last bucket is why the headline percentage has to be read against the LONG
+    population and nothing else. On the box (2026-12-28) 94% of rows had no resolved
+    outcome, which looked like a resolver defect; 99.5% of the `LONG` rows were in
+    fact resolved, and inside the 6.9-day window 3,924 of 3,935. A "resolution rate"
+    over every row measures how often the scanner emits non-tradeable rows, not how
+    healthy the resolver is.
 
     "Resolvable" deliberately does **not** mean "H3 is reachable": on 15m the venue
     serves 666 bars and H3 needs 673, so an H3-based band would be empty and would
@@ -335,7 +353,8 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
 
     def bucket_template() -> dict[str, Any]:
         return {"rows": 0, "resolved": 0, "hidden_by_view": 0, "too_young": 0,
-                "beyond_window": 0, "resolvable": 0}
+                "beyond_window": 0, "resolvable": 0, "not_scored": 0,
+                "long_rows": 0, "long_resolved": 0}
 
     per_tf: dict[str, dict[str, Any]] = {}
     for row in conn.execute(
@@ -345,6 +364,15 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
             "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log s "
             f"WHERE {_RESOLVED} GROUP BY timeframe"):
         per_tf.setdefault(row["tf"], bucket_template())["resolved"] = int(row["n"])
+    # The population a resolution rate can honestly be computed over. Rows in any
+    # other direction are journalled for research and never get an outcome.
+    for row in conn.execute(
+            "SELECT timeframe AS tf, COUNT(*) AS n, "
+            f"       SUM(CASE WHEN {_RESOLVED} THEN 1 ELSE 0 END) AS resolved "
+            "FROM signal_log s WHERE s.direction='LONG' GROUP BY timeframe"):
+        bucket = per_tf.setdefault(row["tf"], bucket_template())
+        bucket["long_rows"] = int(row["n"])
+        bucket["long_resolved"] = int(row["resolved"] or 0)
     for row in conn.execute(
             "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log WHERE symbol LIKE "
             "'%IRT' AND (price_contract IS NULL OR price_contract != ?) GROUP BY timeframe",
@@ -354,12 +382,18 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
     # Every unresolved row the resolver can actually see lands in exactly one timing
     # bucket; the rows it cannot see at all are the `hidden_by_view` column.
     pending = conn.execute(
-        "SELECT timeframe AS tf, ts AS ts FROM signal_log s "
+        "SELECT timeframe AS tf, ts AS ts, direction AS dir FROM signal_log s "
         f"WHERE NOT {_RESOLVED} AND NOT (s.symbol LIKE '%IRT' "
         "AND (s.price_contract IS NULL OR s.price_contract != ?))",
         (IRT_PRICE_CONTRACT,)).fetchall()
     for row in pending:
         bucket = per_tf.setdefault(row["tf"], bucket_template())
+        if row["dir"] != SCOREABLE_DIRECTION:
+            # Not a timing question at all: it will never be scored, so its age is
+            # irrelevant and counting it as "resolvable" inflates a defect that is
+            # not there.
+            bucket["not_scored"] += 1
+            continue
         step = TF_SECONDS.get(row["tf"], 900)
         age_bars = (now - int(row["ts"])) // step
         min_bars = max(1, round(min(HORIZONS.values()) / step))
@@ -382,6 +416,9 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
         bucket["window_days"] = round(window * step / 86400, 1)
         bucket["h3_bars_needed"] = max(1, round(HORIZONS["H3"] / step)) + 1
         bucket["h3_reachable"] = bucket["h3_bars_needed"] <= window
+        bucket["long_resolution_pct"] = (
+            round(100 * bucket["long_resolved"] / bucket["long_rows"], 1)
+            if bucket["long_rows"] else None)
         by_tf.append(bucket)
     hidden = sum(b["hidden_by_view"] for b in by_tf)
     return {
@@ -390,6 +427,7 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
         "by_timeframe": by_tf,
         "hidden_by_view": int(hidden),
         "price_contract_expected": IRT_PRICE_CONTRACT,
+        "scoreable_direction": SCOREABLE_DIRECTION,
         "fetch_bars": FETCH_BARS,
         "retention_bars": dict(RETENTION_BARS),
     }
@@ -744,12 +782,15 @@ def _human_report(payload: dict[str, Any]) -> str:
         if resolution.get("present"):
             lines.append("  resolution:")
             for bucket in resolution["by_timeframe"]:
+                rate = bucket["long_resolution_pct"]
                 lines.append(
-                    f"    {bucket['tf']:>4s} {bucket['rows']:>8d} rows · "
-                    f"{bucket['resolved']:>7d} resolved · hidden-by-view "
-                    f"{bucket['hidden_by_view']:>6d} · beyond-window "
-                    f"{bucket['beyond_window']:>6d} · resolvable-now "
-                    f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>6d}"
+                    f"    {bucket['tf']:>4s} {bucket['rows']:>8d} rows · LONG "
+                    f"{bucket['long_rows']:>7d}: {bucket['long_resolved']:>7d} resolved "
+                    f"({'n/a' if rate is None else f'{rate}%'}) · not-scored "
+                    f"{bucket['not_scored']:>7d} · hidden-by-view "
+                    f"{bucket['hidden_by_view']:>5d} · beyond-window "
+                    f"{bucket['beyond_window']:>5d} · resolvable-now "
+                    f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>5d}"
                     f"  (window {bucket['window_days']}d = {bucket['window_bars']} bars, "
                     f"H3 needs {bucket['h3_bars_needed']} bars: "
                     f"{'reachable' if bucket['h3_reachable'] else 'UNREACHABLE'})")

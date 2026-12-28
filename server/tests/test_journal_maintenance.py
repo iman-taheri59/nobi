@@ -371,7 +371,8 @@ def test_unresolved_rows_are_bucketed_by_cause(db: Path) -> None:
     assert bucket["h3_bars_needed"] == 673
     assert bucket["rows"] == 3
     assert (bucket["too_young"] + bucket["resolvable"] + bucket["beyond_window"]
-            + bucket["resolved"] + bucket["hidden_by_view"]) == bucket["rows"]
+            + bucket["not_scored"] + bucket["resolved"]
+            + bucket["hidden_by_view"]) == bucket["rows"]
     assert young and resolvable and beyond          # ids are only used to build the rows
 
 
@@ -448,3 +449,29 @@ def test_the_resolve_window_is_per_timeframe_not_one_number_for_all(db: Path) ->
     assert jm.resolve_window_bars("1h") == 1200
     assert jm.resolve_window_bars("1m") == 1200     # unmeasured: falls back to the request
     assert jm.resolve_window_bars("15m") < 673
+
+
+def test_rows_that_are_never_scored_are_not_called_resolvable(db: Path) -> None:
+    """`resolve_symbol` only scores LONG, so a NEUTRAL/EXIT row is not "late".
+
+    On the box (2026-12-28) 87.8% of the 15m rows were `EXIT` and 6.0% `NEUTRAL`
+    against 6.3% `LONG`; counting the first two as `resolvable` produced a 23,275-row
+    "scheduling defect" that did not exist (the real number was 11) and made a 99.5%
+    LONG resolution rate look like 6%.
+    """
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 2 * DAY, symbol="LONGMID")
+    for sym, direction in (("EXITMID", "EXIT"), ("NEUTRALMID", "NEUTRAL")):
+        conn.execute(
+            "INSERT INTO signal_log(ts, symbol, timeframe, direction, composite) "
+            "VALUES (?,?,?,?,?)", (_now() - 2 * DAY, sym, "15m", direction, 1.0))
+    conn.commit()
+    conn.close()
+
+    bucket = {b["tf"]: b for b in jm.report(db)["resolution"]["by_timeframe"]}["15m"]
+
+    assert bucket["not_scored"] == 2
+    assert bucket["resolvable"] == 1        # only the LONG row is a real candidate
+    assert bucket["long_rows"] == 1
+    assert bucket["long_resolution_pct"] == 0.0
+    assert jm.SCOREABLE_DIRECTION == "LONG"

@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+- **The report separates the population that can be scored — "94% unresolved" was a
+  wrong denominator:** the 15m direction mix on the box (2026-12-28) was `EXIT`
+  192,594 (0 resolved), `NEUTRAL` 13,100 (0), `LONG` 13,738 (**13,663 = 99.5%**), and
+  inside the 6.9-day window 3,924 of 3,935. `resolve_symbol` only scores
+  `direction='LONG'`, but `journal_scan` journals every symbol on every bar; so a
+  percentage over all rows measures the scanner's emit mix, not the resolver's
+  health. The `resolution` block now counts `LONG` apart
+  (`long_rows`/`long_resolved`/`long_resolution_pct`), non-LONG rows land in
+  `not_scored`, and the `resolvable` bucket only sees LONG (a false 23,275 became a
+  real 11). Side effect: the "no pruning until resolution is fixed" condition has
+  expired — freeing disk now means deleting old `EXIT`/`NEUTRAL` rows, because no
+  metric reads them.
 - **The resolve window is per timeframe (WP-2.1/2.2 report fix):** the report
   applied one number, `666`, to every timeframe, and was wrong in both directions.
   A fresh box measurement (2026-12-28, `get_candles_ex(pair, tf, 1200)`): `15m` 666
