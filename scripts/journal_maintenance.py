@@ -98,14 +98,29 @@ _RESOLVED = ("EXISTS (SELECT 1 FROM signal_outcomes o "
 HORIZONS = {"H1": 3_600, "H2": 86_400, "H3": 7 * 86_400}
 TF_SECONDS = {"15m": 900, "1h": 3_600, "4h": 14_400, "D": 86_400}
 
-#: How many bars a resolve window actually contains — **measured**, not requested.
-#: `main.journal_resolve` asks for 1200, but Nobitex's UDF endpoint retains about a
-#: week: on 2026-12-28, `get_candles_ex` returned 666 bars (6.93 days of 15m) and
-#: `countback=5000` returned 659, while `from/to` windows older than a week answered
-#: `no_data`. Using the requested number here would understate the orphaned
-#: population by half, which is exactly the kind of number this report exists to
-#: prevent.
-RESOLVE_BARS = 666
+#: Bars a resolve pass asks for: `main.journal_resolve` calls
+#: `get_candles_ex(symbol, timeframe, 1200)` for every timeframe.
+FETCH_BARS = 1200
+
+#: Bars the venue actually serves per timeframe — **measured on the box 2026-12-28** by
+#: asking for `FETCH_BARS` and reading back how many arrived and how far they reach:
+#:
+#:   15m    666 bars     6.9 d   Nobitex documents 7 days for 1/5/15/30m; 666 is under it
+#:   1h    1200 bars    50.0 d   equals the request, so the venue holds *at least* this
+#:   4h    1200 bars   200.0 d   same: the request is the binding limit, not the venue
+#:   D      987 bars     2.7 y   the venue's own end of history for BTCIRT
+#:
+#: One window for every timeframe was wrong in **both** directions: it called 1h rows
+#: older than 6.9 days unreachable (1h reaches back 50) and it called H3 unreachable on
+#: 1h/4h/D (673 bars is a third of the 1h window, so H3 is produced there). Only 15m
+#: binds, and it binds by 7 bars — that is the whole finding, and it is invisible if the
+#: number is shared.
+RETENTION_BARS = {"15m": 666, "1h": 1200, "4h": 1200, "D": 987}
+
+
+def resolve_window_bars(timeframe: str) -> int:
+    """Bars one resolve pass can see for ``timeframe``: requested, capped by retention."""
+    return min(FETCH_BARS, RETENTION_BARS.get(timeframe, FETCH_BARS))
 
 #: `journal.signal_evidence` — the view the resolver selects from — hides IRT rows
 #: whose `price_contract` is NULL or anything else. A row hidden there is invisible
@@ -298,9 +313,10 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
     ``hidden_by_view``  the row is IRT but its `price_contract` is not the current
                         contract, so `signal_evidence` hides it from `resolve_symbol`
                         forever. No amount of waiting helps.
-    ``beyond_window``   the row's bar is older than the venue's retention (measured:
-                        ~666 bars of 15m), so it can never be in a dataframe again.
-                        This is WP-2.1's `orphaned` population.
+    ``beyond_window``   the row's bar is older than what this timeframe actually gets
+                        (`resolve_window_bars`: 666 bars of 15m, 1200 of 1h/4h, 987 of
+                        D), so it can never be in a dataframe again. This is WP-2.1's
+                        `orphaned` population.
     ``resolvable``      some horizon can still be filled: the row is inside the
                         window and old enough for at least H1. A large number here is
                         a scheduling defect, not math.
@@ -308,8 +324,10 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
 
     "Resolvable" deliberately does **not** mean "H3 is reachable": on 15m the venue
     serves 666 bars and H3 needs 673, so an H3-based band would be empty and would
-    hide the rows whose H1/H2 are still obtainable. `h3_reachable` is reported next
-    to it instead, because that is a fact about the source, not about the rows.
+    hide the rows whose H1/H2 are still obtainable. On 1h/4h/D the same question
+    answers *yes* (673 bars fits inside 1200/1200/987), which is why the window is
+    per-timeframe and `h3_reachable` is reported next to it instead of being folded
+    into the buckets: it is a fact about the source, not about the rows.
     """
     now = now or _now_ts()
     if not _table_exists(conn, "signal_log"):
@@ -347,7 +365,7 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
         min_bars = max(1, round(min(HORIZONS.values()) / step))
         if age_bars < min_bars:
             bucket["too_young"] += 1
-        elif age_bars >= RESOLVE_BARS:
+        elif age_bars >= resolve_window_bars(row["tf"]):
             bucket["beyond_window"] += 1
         else:
             bucket["resolvable"] += 1
@@ -359,9 +377,11 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
         bucket = dict(per_tf[tf])
         step = TF_SECONDS.get(tf, 900)
         bucket["tf"] = tf
-        bucket["window_days"] = round(RESOLVE_BARS * step / 86400, 1)
+        window = resolve_window_bars(tf)
+        bucket["window_bars"] = window
+        bucket["window_days"] = round(window * step / 86400, 1)
         bucket["h3_bars_needed"] = max(1, round(HORIZONS["H3"] / step)) + 1
-        bucket["h3_reachable"] = bucket["h3_bars_needed"] <= RESOLVE_BARS
+        bucket["h3_reachable"] = bucket["h3_bars_needed"] <= window
         by_tf.append(bucket)
     hidden = sum(b["hidden_by_view"] for b in by_tf)
     return {
@@ -370,7 +390,8 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
         "by_timeframe": by_tf,
         "hidden_by_view": int(hidden),
         "price_contract_expected": IRT_PRICE_CONTRACT,
-        "resolve_window_bars": RESOLVE_BARS,
+        "fetch_bars": FETCH_BARS,
+        "retention_bars": dict(RETENTION_BARS),
     }
 
 
@@ -729,8 +750,8 @@ def _human_report(payload: dict[str, Any]) -> str:
                     f"{bucket['hidden_by_view']:>6d} · beyond-window "
                     f"{bucket['beyond_window']:>6d} · resolvable-now "
                     f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>6d}"
-                    f"  (window {bucket['window_days']}d, H3 needs "
-                    f"{bucket['h3_bars_needed']} bars: "
+                    f"  (window {bucket['window_days']}d = {bucket['window_bars']} bars, "
+                    f"H3 needs {bucket['h3_bars_needed']} bars: "
                     f"{'reachable' if bucket['h3_reachable'] else 'UNREACHABLE'})")
             lines.append(f"    by horizon: {resolution['by_horizon'] or 'none'}")
         buckets = journal.get("by_month") or []

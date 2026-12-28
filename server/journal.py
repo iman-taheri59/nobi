@@ -199,16 +199,27 @@ def horizon_supported(tf: str, horizon_key: str) -> bool:
     return bool(seconds and step and seconds >= step and seconds % step == 0)
 
 
-#: Nobitex's UDF endpoint retains about a week of 15m candles. Measured on the box
-#: on 2026-12-28: a `countback=5000` request returned 659 bars back to
-#: 2026-12-21T08:00, and `from/to` windows 7-30 days old answered `no_data`. A
-#: horizon needs ``bars_for(tf, horizon)`` bars *after* the signal's own bar, so a
-#: window of N bars can only produce horizons needing fewer than N bars.
+#: Nobitex's UDF endpoint keeps far less history on the fine timeframes than on the
+#: coarse ones. Measured on the box on 2026-12-28 by asking for 1200 bars per
+#: timeframe and reading back what arrived (days = bars x bar length):
 #:
-#: H3 (7 days) needs 673 bars on 15m and the venue serves 659-666: it is not late,
-#: it is unreachable. That is why `signal_outcomes` held 13,633 H1, 11,489 H2 and
-#: **zero** H3 rows across 60 days of data. The rule below turns "unreachable" into
-#: a log line instead of a silent zero.
+#:   15m   666 bars    6.9 d    Nobitex documents 7 days of retention for 1/5/15/30m
+#:   1h   1200 bars   50.0 d    equals the request, so the venue holds at least this
+#:   4h   1200 bars  200.0 d    same
+#:   D     987 bars    2.7 y    the venue's own end of history for BTCIRT
+#:
+#: (A `countback=5000` request on 15m returned 659 bars back to 2026-12-21T08:00, and
+#: `from/to` windows 7-30 days old answered `no_data` — the 7-day figure is documented,
+#: not just observed. `page` is not a way around it: retention is the limit.)
+#:
+#: A horizon needs ``bars_for(tf, horizon)`` bars *after* the signal's own bar, so a
+#: window of N bars can only produce horizons needing fewer than N bars. H3 (7 days)
+#: needs 673 bars: unreachable on 15m (666), reachable on 1h (1200), 4h (1200) and
+#: D (987). That is why the rule below takes the window **per timeframe** and why
+#: `signal_outcomes` held 13,633 H1, 11,489 H2 and **zero** H3 rows across 60 days:
+#: the resolver was producing what it could see, and on 15m — the timeframe the scan
+#: writes to — it could not see H3. The rule turns "unreachable" into a log line
+#: instead of a silent zero.
 _WARNED_WINDOWS: set[tuple[str, int]] = set()
 
 

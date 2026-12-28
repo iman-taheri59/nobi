@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+- **The resolve window is per timeframe (WP-2.1/2.2 report fix):** the report
+  applied one number, `666`, to every timeframe, and was wrong in both directions.
+  A fresh box measurement (2026-12-28, `get_candles_ex(pair, tf, 1200)`): `15m` 666
+  bars (6.9 d), `1h` 1200 (50.0 d), `4h` 1200 (200.0 d), `D` 987 (2.7 y). So H3,
+  which needs 673 bars, is impossible on 15m **only** and is produced on
+  `1h`/`4h`/`D`; the report had been calling `1h` rows older than 6.9 days
+  unreachable and H3 unreachable on all three coarse timeframes too.
+  `RETENTION_BARS` plus `resolve_window_bars(tf)` replaced the single number and
+  every bucket now prints its `window_bars`. (`page` does work — the 666 comes from
+  two pages — but it is not a way around retention: Nobitex documents 7 days for
+  1/5/15/30m and clamps `countback` above 500 to 500.)
 - **Outcome resolution: every timeframe, and honesty about what the source cannot
   give (WP-2.1/2.2):** three defects with one root cause were measured on the box
   journal. (1) The scheduled loop only ever called `journal_resolve("15m")`, so 273
@@ -26,7 +37,8 @@
   row's bar is older than the resolver's 1200-candle window — this is the `orphaned`
   population that is silent today), `resolvable` (horizon matured and the bar is
   still inside the window — a scheduling defect) and `too_young` (H3 not matured).
-  The resolve window is printed per timeframe (15m: 12.5 days, 1h: 50, 4h: 200),
+  The resolve window is printed per timeframe (15m: 6.9 days = 666 bars, 1h: 50,
+  4h: 200, D: 987 bars),
   because a resolution percentage without a window misleads. The horizon table is
   duplicated so the script stays standalone; a test asserts it matches
   `journal.HORIZONS` and `journal.TF_SECONDS`.

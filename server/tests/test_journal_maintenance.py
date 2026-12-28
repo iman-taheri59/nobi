@@ -364,6 +364,7 @@ def test_unresolved_rows_are_bucketed_by_cause(db: Path) -> None:
     assert bucket["beyond_window"] == 1
     assert bucket["hidden_by_view"] == 0
     assert bucket["window_days"] == pytest.approx(6.9, abs=0.1)
+    assert bucket["window_bars"] == 666
     # 15m H3 needs 673 bars and the venue serves 666: unreachable, and the report
     # has to say so rather than presenting an empty band as good news.
     assert bucket["h3_reachable"] is False
@@ -408,5 +409,42 @@ def test_horizon_counts_are_reported(db: Path) -> None:
     block = jm.report(db)["resolution"]
 
     assert block["by_horizon"] == {"H1": 1, "H3": 1}
-    assert block["resolve_window_bars"] == 666
+    assert block["fetch_bars"] == 1200
+    assert block["retention_bars"] == {"15m": 666, "1h": 1200, "4h": 1200, "D": 987}
     assert block["price_contract_expected"] == jm.IRT_PRICE_CONTRACT
+
+
+def test_the_resolve_window_is_per_timeframe_not_one_number_for_all(db: Path) -> None:
+    """Only 15m gets 6.9 days: 1h reaches 50, 4h 200, D 2.7 years (box, 2026-12-28).
+
+    Sharing one 666-bar window across every timeframe was wrong in both directions:
+    it classified 1h rows older than 6.9 days as unreachable (1h still serves them)
+    and it reported H3 as unreachable on 1h/4h/D (673 bars is a third of the 1h
+    window). A single number hides both errors, so both are pinned here.
+    """
+    conn = journal.connect(db)
+    _signal(conn, ts=_now() - 20 * DAY, symbol="H1OLDMID", timeframe="1h")    # 480 bars
+    _signal(conn, ts=_now() - 80 * DAY, symbol="H1FAROLD", timeframe="1h")    # 1920 bars
+    _signal(conn, ts=_now() - 400 * DAY, symbol="DDEEP", timeframe="D")       # 400 bars
+    conn.commit()
+    conn.close()
+
+    block = jm.report(db)["resolution"]
+    buckets = {b["tf"]: b for b in block["by_timeframe"]}
+
+    assert buckets["1h"]["window_bars"] == 1200
+    assert buckets["1h"]["window_days"] == pytest.approx(50.0, abs=0.2)
+    assert buckets["1h"]["resolvable"] == 1        # 20 days: still inside 50
+    assert buckets["1h"]["beyond_window"] == 1     # 80 days: past the window
+    assert buckets["1h"]["h3_reachable"] is True
+
+    assert buckets["D"]["window_bars"] == 987
+    assert buckets["D"]["resolvable"] == 1
+    assert buckets["D"]["h3_reachable"] is True
+
+    # No 15m rows in this fixture, so 15m is checked through the window itself: it is
+    # the one timeframe where 672 bars after the signal (673 with it) cannot be served.
+    assert jm.resolve_window_bars("15m") == 666
+    assert jm.resolve_window_bars("1h") == 1200
+    assert jm.resolve_window_bars("1m") == 1200     # unmeasured: falls back to the request
+    assert jm.resolve_window_bars("15m") < 673
