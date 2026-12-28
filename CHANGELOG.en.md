@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **The "resolvable" bucket now counts from the first horizon the timeframe can
+  express:** 4h never produces H1 (one hour is shorter than its bar) and neither does
+  D, but the report measured both against H1. On the box that showed as
+  `4h … resolvable-now 9 · 0 resolved`, sitting there forever and looking like a
+  resolver bug. `youngest_supported_bars(tf)` is the yardstick now (4h: 6 bars = 24h,
+  15m: 4, D: 1) and a test pins this script's `horizon_supported` to the app's.
 - **The report separates the population that can be scored — "94% unresolved" was a
   wrong denominator:** the 15m direction mix on the box (2026-12-28) was `EXIT`
   192,594 (0 resolved), `NEUTRAL` 13,100 (0), `LONG` 13,738 (**13,663 = 99.5%**), and

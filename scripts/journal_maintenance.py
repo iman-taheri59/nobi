@@ -122,6 +122,35 @@ def resolve_window_bars(timeframe: str) -> int:
     """Bars one resolve pass can see for ``timeframe``: requested, capped by retention."""
     return min(FETCH_BARS, RETENTION_BARS.get(timeframe, FETCH_BARS))
 
+
+def horizon_supported(timeframe: str, key: str) -> bool:
+    """Whether ``timeframe`` can express the wall-clock horizon exactly.
+
+    Duplicated from `journal.horizon_supported` on purpose (this script must run
+    when the app's dependencies are broken); `test_journal_maintenance.py` pins the
+    two together. One hour cannot be measured with 4h candles, so H1 is absent on
+    4h and H1/H2 are absent on D.
+    """
+    seconds = HORIZONS.get(key)
+    step = TF_SECONDS.get(timeframe)
+    return bool(seconds and step and seconds >= step and seconds % step == 0)
+
+
+def youngest_supported_bars(timeframe: str) -> int:
+    """Bars before the *first* horizon this timeframe can represent matures.
+
+    The "resolvable now" bucket used H1 for every timeframe, which labelled a 4h
+    row two hours old as "some horizon can still be filled" when in fact nothing
+    can be produced from it for another 20 hours — H1 does not exist on 4h. On D
+    the first observable horizon is H2 (one bar); H1 does not exist there either.
+    """
+    step = TF_SECONDS.get(timeframe, 900)
+    seconds = min(
+        (sec for key, sec in HORIZONS.items() if horizon_supported(timeframe, key)),
+        default=min(HORIZONS.values()),
+    )
+    return max(1, round(seconds / step))
+
 #: The only direction `journal.resolve_symbol` scores, because only a LONG has a
 #: tradeable R. Every other row is journalled for research and never resolved; a
 #: percentage computed over all of them measures the scanner's emit mix, not the
@@ -396,7 +425,7 @@ def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[
             continue
         step = TF_SECONDS.get(row["tf"], 900)
         age_bars = (now - int(row["ts"])) // step
-        min_bars = max(1, round(min(HORIZONS.values()) / step))
+        min_bars = youngest_supported_bars(row["tf"])
         if age_bars < min_bars:
             bucket["too_young"] += 1
         elif age_bars >= resolve_window_bars(row["tf"]):
