@@ -91,6 +91,23 @@ DEFAULT_AUDIT_DAYS = 365
 _RESOLVED = ("EXISTS (SELECT 1 FROM signal_outcomes o "
              "WHERE o.signal_id = s.id AND o.resolved_at IS NOT NULL)")
 
+#: Horizon metadata, duplicated on purpose: this script must keep working when the
+#: app's own dependencies are broken (same reason `state_backup.py` is standalone),
+#: so it does not import `journal`. `test_journal_maintenance.py` asserts these match
+#: `journal.HORIZONS` / `journal.TF_SECONDS`, which is what makes the duplication safe.
+HORIZONS = {"H1": 3_600, "H2": 86_400, "H3": 7 * 86_400}
+TF_SECONDS = {"15m": 900, "1h": 3_600, "4h": 14_400, "D": 86_400}
+
+#: `main.journal_resolve` fetches this many candles per symbol and timeframe, so a
+#: signal whose bar is older than `RESOLVE_BARS * step` can never be resolved: its
+#: bar is outside every window the resolver will ever ask for.
+RESOLVE_BARS = 1_200
+
+#: `journal.signal_evidence` — the view the resolver selects from — hides IRT rows
+#: whose `price_contract` is NULL or anything else. A row hidden there is invisible
+#: to `resolve_symbol`, so it can never gain an outcome.
+IRT_PRICE_CONTRACT = "irt-toman-v2"
+
 #: Timer-ish keys kept in journal_meta, so a restart does not forget the schedule.
 META_LAST_PRUNE = "maintenance.last_prune_at"
 META_LAST_VACUUM = "maintenance.last_full_vacuum_at"
@@ -269,6 +286,93 @@ def _signal_log_stats(conn: sqlite3.Connection, max_age_days: int,
     }
 
 
+def _resolution_stats(conn: sqlite3.Connection, now: int | None = None) -> dict[str, Any]:
+    """Why the unresolved rows are unresolved — measured, per timeframe.
+
+    Three causes, and they need three different fixes, so they are counted apart:
+
+    ``hidden_by_view``  the row is IRT but its `price_contract` is not the current
+                        contract, so `signal_evidence` hides it from `resolve_symbol`
+                        forever. No amount of waiting helps.
+    ``beyond_window``   the row's bar is older than the resolver's candle window
+                        (`RESOLVE_BARS`), so the bar can never be in the dataframe
+                        again. This is WP-2.1's `orphaned` population, and today it
+                        is silent.
+    ``resolvable``      the horizon has matured and the bar is still inside the
+                        window: these are the rows the resolve loop should be filling.
+                        A large number here is a scheduling/latency defect, not math.
+    ``too_young``       the horizon has not matured yet. Correct behaviour, not a bug.
+    """
+    now = now or _now_ts()
+    if not _table_exists(conn, "signal_log"):
+        return {"present": False}
+    per_tf: dict[str, dict[str, Any]] = {}
+    # Each unresolved row lands in exactly one bucket: the rows the resolver cannot
+    # even see are counted separately, because their fix is a data repair rather than
+    # a scheduling or window change.
+    pending = conn.execute(
+        "SELECT timeframe AS tf, ts AS ts FROM signal_log s "
+        f"WHERE NOT {_RESOLVED} AND NOT (s.symbol LIKE '%IRT' "
+        "AND (s.price_contract IS NULL OR s.price_contract != ?))",
+        (IRT_PRICE_CONTRACT,)).fetchall()
+    totals = conn.execute(
+        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log GROUP BY timeframe").fetchall()
+    resolved_by_tf = conn.execute(
+        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log s "
+        f"WHERE {_RESOLVED} GROUP BY timeframe").fetchall()
+    for row in totals:
+        per_tf[row["tf"]] = {"rows": int(row["n"]), "resolved": 0, "hidden_by_view": 0,
+                             "too_young": 0, "beyond_window": 0, "resolvable": 0}
+    for row in resolved_by_tf:
+        per_tf.setdefault(row["tf"], {"rows": 0, "resolved": 0, "hidden_by_view": 0,
+                                      "too_young": 0, "beyond_window": 0,
+                                      "resolvable": 0})["resolved"] = int(row["n"])
+    youngest_horizon = max(HORIZONS.values())
+    for row in pending:
+        tf = row["tf"]
+        bucket = per_tf.setdefault(tf, {"rows": 0, "resolved": 0, "hidden_by_view": 0,
+                                        "too_young": 0, "beyond_window": 0,
+                                        "resolvable": 0})
+        step = TF_SECONDS.get(tf, 900)
+        age = now - int(row["ts"])
+        if age < youngest_horizon:
+            bucket["too_young"] += 1
+        elif age >= RESOLVE_BARS * step:
+            bucket["beyond_window"] += 1
+        else:
+            bucket["resolvable"] += 1
+    hidden = conn.execute(
+        "SELECT COUNT(*) FROM signal_log WHERE symbol LIKE '%IRT' "
+        "AND (price_contract IS NULL OR price_contract != ?)", (IRT_PRICE_CONTRACT,)
+    ).fetchone()[0]
+    # Attribute the hidden rows to their timeframe as well: a bug that hides one
+    # timeframe and not another is a different bug from one that hides all of them.
+    hidden_by_tf = conn.execute(
+        "SELECT timeframe AS tf, COUNT(*) AS n FROM signal_log WHERE symbol LIKE '%IRT' "
+        "AND (price_contract IS NULL OR price_contract != ?) GROUP BY timeframe",
+        (IRT_PRICE_CONTRACT,)).fetchall()
+    for row in hidden_by_tf:
+        per_tf.setdefault(row["tf"], {"rows": 0, "resolved": 0, "hidden_by_view": 0,
+                                      "too_young": 0, "beyond_window": 0,
+                                      "resolvable": 0})["hidden_by_view"] = int(row["n"])
+    by_horizon = {r["horizon_key"]: int(r["n"]) for r in conn.execute(
+        "SELECT horizon_key, COUNT(*) AS n FROM signal_outcomes GROUP BY horizon_key")}
+    by_tf = []
+    for tf in sorted(per_tf, key=lambda k: -per_tf[k]["rows"]):
+        bucket = dict(per_tf[tf])
+        bucket["tf"] = tf
+        bucket["window_days"] = round(RESOLVE_BARS * TF_SECONDS.get(tf, 900) / 86400, 1)
+        by_tf.append(bucket)
+    return {
+        "present": True,
+        "by_horizon": by_horizon,
+        "by_timeframe": by_tf,
+        "hidden_by_view": int(hidden),
+        "price_contract_expected": IRT_PRICE_CONTRACT,
+        "resolve_window_bars": RESOLVE_BARS,
+    }
+
+
 def report(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
            audit_days: int = DEFAULT_AUDIT_DAYS) -> dict[str, Any]:
     if not db.exists():
@@ -296,6 +400,7 @@ def report(db: Path, *, max_age_days: int = DEFAULT_AGE_DAYS,
             "objects": _object_sizes(conn),
             "tables": _table_rows(conn),
             "journal": _signal_log_stats(conn, max_age_days, audit_days),
+            "resolution": _resolution_stats(conn),
             "disk_free_bytes": shutil.disk_usage(db.parent).free,
             "at": _iso(_now_ts()),
         }
@@ -613,6 +718,18 @@ def _human_report(payload: dict[str, Any]) -> str:
         lines.append(f"  shadow orphans: {journal['shadow_orphans']} · audit_log: "
                      f"{journal['audit_log'].get('rows')} rows, "
                      f"{journal['audit_log'].get('older_than_policy')} older than policy")
+        resolution = payload.get("resolution") or {}
+        if resolution.get("present"):
+            lines.append("  resolution:")
+            for bucket in resolution["by_timeframe"]:
+                lines.append(
+                    f"    {bucket['tf']:>4s} {bucket['rows']:>8d} rows · "
+                    f"{bucket['resolved']:>7d} resolved · hidden-by-view "
+                    f"{bucket['hidden_by_view']:>6d} · beyond-window "
+                    f"{bucket['beyond_window']:>6d} · resolvable-now "
+                    f"{bucket['resolvable']:>5d} · too-young {bucket['too_young']:>6d}"
+                    f"  (window {bucket['window_days']}d)")
+            lines.append(f"    by horizon: {resolution['by_horizon'] or 'none'}")
         buckets = journal.get("by_month") or []
         if buckets:
             lines.append("  by month (rows / unresolved):")

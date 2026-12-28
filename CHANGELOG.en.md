@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+- **The report now counts *why* a row is unresolved (WP-2.1/2.2 groundwork):** on the
+  box 94% of signals had no resolved outcome, and a resolution percentage alone does
+  not say why. The `resolution` block in `report` puts every unresolved row in
+  exactly one bucket: `hidden_by_view` (an IRT row whose `price_contract` is not the
+  current one, so `signal_evidence` hides it from the resolver), `beyond_window` (the
+  row's bar is older than the resolver's 1200-candle window — this is the `orphaned`
+  population that is silent today), `resolvable` (horizon matured and the bar is
+  still inside the window — a scheduling defect) and `too_young` (H3 not matured).
+  The resolve window is printed per timeframe (15m: 12.5 days, 1h: 50, 4h: 200),
+  because a resolution percentage without a window misleads. The horizon table is
+  duplicated so the script stays standalone; a test asserts it matches
+  `journal.HORIZONS` and `journal.TF_SECONDS`.
 - **The journal gets pruned, finally (WP-2.4 / R-03):** the journal was measured at
   450,228,224 bytes on the box, and until today `server/journal.py` had **no**
   `DELETE` and **no** `VACUUM` anywhere. `scripts/journal_maintenance.py` adds three
