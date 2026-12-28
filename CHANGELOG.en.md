@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+- **The missing `scan_candidates.signal_id` index (WP-2.6):** pruning was effectively
+  unrunnable. `scan_candidates.signal_id` is a foreign key with `ON DELETE SET NULL`
+  and **no index**, so with `foreign_keys=ON` every deleted `signal_log` row triggered
+  a full scan of the candidate table — twice (once to find children, once to apply the
+  `SET NULL`). Measured on the live box (2026-12-28): 5,882 rows in eleven minutes,
+  456 GB read through the page cache and 99.7% of a core, while the delete's own plan
+  was `SEARCH signal_log USING INDEX ix_signal_ts`. On a synthetic journal with 40,000
+  rows and 100,000 candidates: **438 s without the index, 0.36 s with it**. The index
+  now lives in `signal_cycles.SCHEMA`. Deletes also use keyset pagination
+  (`AND s.id > ?`) instead of restarting from the top of the table every batch, and
+  progress is logged to stderr every 15 s so a long run stops looking hung.
 - **Two-tier prune: dead rows and never-scored rows (WP-2.5):** the old policy only
   knew age and "has an outcome", so it kept two populations forever: (1) 110,552 rows
   the system itself froze with a `void_reason` (`mark_orphaned`/`mark_void`) and
