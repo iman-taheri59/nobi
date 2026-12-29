@@ -36,12 +36,26 @@ def main() -> int:
     start = float(s.get("start_equity") or 0)
     eq = float(s.get("equity") or 0)
     curve = [c for c in (s.get("equity_curve") or []) if isinstance(c, (list, tuple)) and len(c) >= 2]
-    peak = max((float(c[1]) for c in curve), default=eq)
-    dd = (eq / peak - 1) * 100 if peak else 0.0
+    # The high-water mark is stored, and the curve is only a window: it used to be
+    # appended on every 8-second tick and truncated to 500 points, so a report that
+    # read the peak off it said "drawdown -0.06%" while the account was 20.7% down.
+    # Stored fields win; the curve is the fallback for older files that lack them.
+    stored_peak = s.get("peak_equity")
+    stored_dd = s.get("max_drawdown_pct")
+    try:
+        peak = float(stored_peak) if stored_peak is not None else max((float(c[1]) for c in curve), default=eq)
+        peak_source = "stored peak_equity" if stored_peak is not None else "curve window"
+    except (TypeError, ValueError):
+        peak, peak_source = max((float(c[1]) for c in curve), default=eq), "curve window"
+    try:
+        dd = float(stored_dd) if stored_dd is not None else (eq / peak - 1) * 100 if peak else 0.0
+    except (TypeError, ValueError):
+        dd = (eq / peak - 1) * 100 if peak else 0.0
     print(f"paper state  written {s.get('ts')}  file age {time.time() - datetime.fromisoformat(str(s.get('ts')).replace('Z', '+00:00')).timestamp():.0f}s"
           if s.get("ts") else "paper state  (no ts)")
     print(f"  equity {eq:,.2f} / start {start:,.2f}  ({(eq / start - 1) * 100 if start else 0:+.2f}%)  cash {float(s.get('cash') or 0):,.2f}"
-          f"  peak {peak:,.2f}  drawdown {dd:+.2f}%  curve points {len(curve)}")
+          f"  peak {peak:,.2f} ({peak_source})  drawdown {(-abs(dd) if dd else 0.0):+.2f}%"
+          f"  curve points {len(curve)}")
     print(f"  halted {s.get('halted')}  reasons {s.get('halt_reasons') or []}")
     pos = s.get("positions") or {}
     open_ = {k: v for k, v in pos.items() if isinstance(v, dict) and v.get("state") in ("OPEN", "PARTIAL", "PENDING")}

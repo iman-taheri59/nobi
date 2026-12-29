@@ -2,6 +2,45 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 3.3.3
+
+Five fixes from the 29 December 2026 review of live data. All five share one
+shape: something called a "backup" or a "history" was really a window of the last
+few hours.
+
+- **The paper account is in the archive now (format 3):** `state_backup.py`
+  archived three SQLite databases and not `paper_state.json` — the file holding
+  the equity, the open legs, the trade ledger and the kill-switch latch. The only
+  copy of the account's history therefore lived on the machine being backed up,
+  while `backup.state` in `/api/health` reported `ok` and `verified: true` the
+  whole time, because nothing it checked was the account. `--paper` is now in the
+  unit, the manifest records a `kind` per file, `verify` parses the JSON (instead
+  of running `integrity_check` on it), and `restore` puts it back with the three
+  databases. A missing file does not fail the run, but it is written down:
+  `paper_state: {present: false}` in `backup-state.json` and in `/api/health`.
+- **The trade ledger is no longer deleted by a flood of refusals:** retention was
+  "the last 400 events + realized exits inside 8 days", and `record_refusal` calls
+  `save()` on *every* refusal — 4,652 to 6,515 a day between 23 and 27 December.
+  One busy day filled the whole 400-event tail with `reject`, so the next `save()`
+  dropped every closed trade older than eight days. On the live file of 29
+  December `cash` was down 20,684 USD and the surviving events explained 3,817 of
+  it (14 surviving closes out of the ~81 that move of that size needs). Three
+  separate budgets now: `tp1/partial/close` with **no age limit**, 500
+  `submit/fill` events (the ones that move cash) and 300 `reject`.
+- **Every event records the dollars it moved:** `fill`, `close` and `tp1` now
+  carry `size_usd`, `quote_rate` and `fee_usd`. `fee` and `qty` are in the pair's
+  quote currency, so reconciling `cash` against the ledger needed the FX rate of a
+  past moment, which nothing stored.
+- **One equity point a minute, not one every eight seconds:**
+  `_mark_equity_minute` appended a point on every position tick (8 s) and `save()`
+  kept 500 of them — about 67 minutes of history, which is why a 20.7 % drawdown
+  read as "−0.06 %" off the curve. The mark still happens on every tick; the curve
+  now appends at most one point per 60 s, capped at 2,000 points (~33 h).
+- **`paper_state_summary.py` reads the peak from the file:** not from the curve.
+  On the real file the script printed `drawdown -0.06%` for an account 20.7 % down.
+  The stored `peak_equity` and `max_drawdown_pct` are now authoritative, the curve
+  is a fallback for older files, and the source of the number is printed.
+
 ## 3.3.2
 
 - **The archive watchdog's memory: 195 MB to 20 MB (WP-2.9):** the watchdog timer

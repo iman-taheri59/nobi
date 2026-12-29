@@ -700,7 +700,7 @@ auth_basic_user_file /etc/nginx/.htpasswd;
 |---|---|---|
 | `journal.db` | `/srv/nobi-data/journal.db` | تاریخچهٔ سیگنالها |
 | `auth.db` | `/srv/nobi-data/auth.db` | **هیچکس نمیتواند وارد شود** |
-| `paper_state.json` | `/srv/nobi-data/paper_state.json` | پوزیشنها |
+| `paper_state.json` | `/srv/nobi-data/paper_state.json` | **کل حساب کاغذی**: پوزیشن‌ها، دفتر معاملات، اوج سرمایه |
 | `live_execution.db` | `/srv/nobi-data/live_execution.db` | دفتر اجرای واقعی |
 | `nobi.env` | `/etc/nobi/nobi.env` | توکن اسکریپتها |
 | `domain` + قالبها | `/etc/nobi/domain`, `/usr/local/share/nobi-installer/` | نصبگر مرورگری از کار میافتد |
@@ -712,7 +712,8 @@ sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py \
   backup --output /srv/nobi-data/backup \
   --journal /srv/nobi-data/journal.db \
   --auth   /srv/nobi-data/auth.db \
-  --live   /srv/nobi-data/live_execution.db
+  --live   /srv/nobi-data/live_execution.db \
+  --paper  /srv/nobi-data/paper_state.json
 ```
 
 و بازیابی (حتماً قبلش سرویس و همهٔ نویسنده‌های DB را متوقف کنید؛ [پیش‌شرط‌های بازیابی آفلاین](operations-recovery.md)، از جمله checkpoint امن WAL، الزامی‌اند):
@@ -723,7 +724,8 @@ sudo -u nobi /opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py \
   restore /srv/nobi-data/backup/<archive> --force --offline \
   --journal /srv/nobi-data/journal.db \
   --auth /srv/nobi-data/auth.db \
-  --live /srv/nobi-data/live_execution.db
+  --live /srv/nobi-data/live_execution.db \
+  --paper /srv/nobi-data/paper_state.json
 # پس از موفقیت و بررسی سازگاری، بازگرداندن سرویس مرحلهٔ جداگانه است.
 ```
 
@@ -756,12 +758,18 @@ journalctl -u nobi-state-backup -n 40 --no-pager
 
 | مرحله | چه چیزی | چرا |
 |---|---|---|
-| `backup` | snapshot سه دیتابیس با backup API خودِ SQLite | کپی خام از فایل در حال نوشتن، خراب است |
-| `--verify` | باز کردن همان آرشیو، تطبیق SHA-256 و اندازهٔ هر فایل، و `PRAGMA integrity_check` روی نسخهٔ استخراج‌شده | آرشیوی که کسی باز نکرده، فرضیه است نه بکاپ |
+| `backup` | snapshot سه دیتابیس با backup API خودِ SQLite **+ کپی `paper_state.json`** | کپی خام از فایل در حال نوشتن، خراب است؛ و حساب کاغذی اصلاً کپی نداشت |
+| `--verify` | باز کردن همان آرشیو، تطبیق SHA-256 و اندازهٔ هر فایل، `PRAGMA integrity_check` روی نسخهٔ استخراج‌شده و پارس‌شدن JSON حساب | آرشیوی که کسی باز نکرده، فرضیه است نه بکاپ |
 | `--keep-daily 7 --keep-weekly 4` | نگه‌داشتن ۷ نمونهٔ روزانه + ۴ نمونهٔ هفتگی (اجتماع دو مجموعه، نه دو حذف مستقل) | رشد بی‌نهایت دیسک؛ DB ژورنال از ۴۰۰ مگابایت گذشته است |
 
 - خروجی هر اجرا با `--json` در journal ثبت می‌شود: نام آرشیو، حجم، نتیجهٔ تأیید
-  (`verified=3db`) و تعداد حذف/نگه‌داشت.
+  (`verified=3db+1file`) و تعداد حذف/نگه‌داشت.
+- **از ۲۹ دسامبر ۲۰۲۶ آرشیو حساب کاغذی را هم دارد** (format 3). پیش از آن این فایل
+  در هیچ آرشیوی نبود، پس همان‌جا که ماشین بکاپ می‌شد تنها نسخهٔ آن هم بود: در بازبینی
+  همان تاریخ، فایلِ زنده فقط ۳٬۸۱۷ دلار از افت ۲۰٬۶۸۴ دلاری حساب را توضیح می‌داد و
+  هیچ کپی قدیمی‌تری برای مقایسه وجود نداشت. اگر `paper_state.json` سر جایش نباشد، اجرا
+  شکست نمی‌خورد (بکاپ ژورنال از دست نمی‌رود) ولی `backup-state.json` و `/api/health`
+  هر دو `paper_state: {present: false}` را نشان می‌دهند.
 - **فقط** فایل‌هایی که خودِ اسکریپت ساخته (`nobitrader-state-YYYYmmddTHHMMSSZ.zip`)
   کاندید حذف‌اند؛ کپی دستی شما هرگز توسط تایمر پاک نمی‌شود.
 - هشدار تلگرام از دو کلید موجود استفاده می‌کند: `NBX_TELEGRAM_TOKEN` و
@@ -1258,7 +1266,7 @@ Stop هزینهٔ RAM/CPU دارد ولی سریع برمیگردد، Terminate 
 | `deploy/nobi-helper-client` | کلاینت بلامتیاز داخل پروسهٔ وب |
 | `deploy/nobi.env.example` | الگوی کامل `/etc/nobi/nobi.env` |
 | `scripts/check_deploy.py` | ۱۳ سنجهٔ استقرار (شامل `readonly` رفتاری) |
-| `scripts/state_backup.py` | بکاپ/بازیابی سه دیتابیس |
+| `scripts/state_backup.py` | بکاپ/بازیابی سه دیتابیس + `paper_state.json` |
 | `scripts/manage_users.py` | کاربران، نقشها، دعوتها، نشستها |
 | `docs/deploy-arvan-vpc.md` | حالت دو ابرک (nginx جدا از اپ) |
 
