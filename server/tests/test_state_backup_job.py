@@ -62,13 +62,20 @@ def _fake_archives(directory: Path, *, days: int, start: datetime) -> list[Path]
 # --------------------------------------------------------------------------- #
 def test_verification_reads_the_archive_without_touching_state(tmp_path):
     journal, auth, live = _three(tmp_path)
-    archive = sb.create_backup(tmp_path / "b.zip", journal, auth, live)
+    # Explicit: `conftest` points NBX_PAPER_STATE at the test scratch file, so the
+    # default would make this test depend on another suite's leftovers.
+    archive = sb.create_backup(tmp_path / "b.zip", journal, auth, live,
+                              tmp_path / "no-paper.json")
     before = {path: path.stat().st_mtime_ns for path in (journal, auth, live)}
 
     report = sb.verify_archive(archive)
 
     assert report["ok"] is True
-    assert set(report["files"]) == {"journal.db", "auth.db", "live_execution.db"}
+    # No paper file at this path: the manifest records the absence rather than
+    # pretending the archive is complete.
+    assert set(report["files"]) == {"journal.db", "auth.db", "live_execution.db",
+                                    "paper_state.json"}
+    assert report["files"]["paper_state.json"] == {"present": False}
     assert report["files"]["journal.db"]["tables"] >= 1
     assert {path: path.stat().st_mtime_ns for path in (journal, auth, live)} == before
 

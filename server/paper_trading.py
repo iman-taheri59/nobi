@@ -68,8 +68,31 @@ def _fee_pct(symbol: str) -> float:
 
 #: Event kinds that move realized PnL. `refresh_risk_triggers` sums exactly
 #: these over the day/week kill-switch windows, so `save()` must retain them
-#: across restarts even when they fall outside the 400-event display tail.
+#: across restarts — with no age limit (see `_retained_orders`).
 REALIZED_KINDS = frozenset({"tp1", "partial", "close"})
+
+#: Event kinds that move **cash**. A fill spends cash and a close returns it, so
+#: these are what makes `start + Σpnl = cash + open_cost` checkable at all. They
+#: share a bounded budget with the realized ledger rather than the refusal tail.
+EXECUTION_KINDS = frozenset({"submit", "fill"})
+
+#: How many refusals the state file keeps. Measured on the live box: 4 652–6 515
+#: refusals *per day* between 2026‑12‑23 and 2026‑12‑27. Under the old single
+#: 400-event tail those rows evicted closed trades, and `save()` had no way to
+#: put them back — the ledger and the noise now have separate budgets.
+REJECT_TAIL = 300
+#: Executions kept next to the ledger. One fill per trade, so this is generous.
+EXECUTION_TAIL = 500
+
+#: Points kept on the equity curve. The curve used to be appended on every
+#: position tick (`TICK_S` = 8 s) and truncated to 500 points, so the file held
+#: 67 minutes of history — measured 04:28→05:45Z on 2026‑12‑29, while the account
+#: was 20.7 % down. 2 000 points at one mark a minute is 33 hours of curve, and
+#: `peak_equity` / `max_drawdown_pct` are stored separately so correctness never
+#: depends on how far back this window reaches.
+EQUITY_MARK_MIN_S = 60.0
+EQUITY_CURVE_POINTS = 2000
+
 
 def _execution_plan_error(side: str, entry: float, stop: float, tp1: float,
                           tp2: float) -> tuple[str | None, float | None]:
@@ -751,23 +774,28 @@ class PaperBroker:
         log.warning("paper state: %s (%s)", why, path)
 
     def _retained_orders(self) -> list[OrderEvent]:
-        """What a restart must not lose: the last 400 events, plus every
-        realized exit inside the weekly kill-switch window.
+        """What a restart must not lose — three budgets, not one tail.
 
-        `refresh_risk_triggers` sums tp1/partial/close events over day/week
-        windows from this list. Truncating to `orders[-400:]` alone dropped
-        realized exits older than the tail after a restart, so the daily and
-        weekly percentages silently under-counted and the kill switch could
-        miss a loss that had already happened.
+        * ``REALIZED_KINDS`` (tp1/partial/close) are kept **without an age
+          limit**. They are the account's ledger: the daily/weekly kill-switch
+          windows read them, and so does every attempt to answer "where did the
+          money go". Losing them is not theoretical. On 2026‑12‑29 the surviving
+          state file explained −3 817 of a −20 684 equity move: the days that
+          logged 4 652–6 515 refusals each had filled the single 400-event tail
+          with rejects, so every closed trade older than eight days was dropped
+          at the next `save()` — roughly 80 % of the trading history.
+        * ``EXECUTION_KINDS`` (submit/fill) are what moved cash, so the ledger
+          and the cash balance can be reconciled at all.
+        * ``reject`` is capped and newest-first: noise, useful for a day, never
+          the ledger. It is the only thing that should ever be thrown away.
         """
-        n = len(self.orders)
-        keep_from = max(0, n - 400)
-        cutoff = time.time() - 8 * 86400  # windows look back at most 7 days
-        older_realized = [
-            e for e in self.orders[:keep_from]
-            if e.kind in REALIZED_KINDS and float(e.ts) >= cutoff
-        ]
-        return older_realized + list(self.orders[keep_from:])
+        realized = [e for e in self.orders if e.kind in REALIZED_KINDS]
+        executions = [e for e in self.orders if e.kind in EXECUTION_KINDS][-EXECUTION_TAIL:]
+        refusals = [e for e in self.orders if e.kind == "reject"][-REJECT_TAIL:]
+        # Same event object can only land in one bucket; the dict is here so an
+        # event kind added later cannot be duplicated by two overlapping slices.
+        unique = {id(e): e for e in (*realized, *executions, *refusals)}
+        return sorted(unique.values(), key=lambda e: float(e.ts))
 
     def save(self):
         """Write the account atomically: temp file, fsync, rename.
@@ -783,7 +811,7 @@ class PaperBroker:
             "start_equity": self.start_equity,
             "equity": self.equity,
             "cash": self.cash,
-            "equity_curve": [list(x) for x in self.equity_curve[-500:]],
+            "equity_curve": [list(x) for x in self.equity_curve[-EQUITY_CURVE_POINTS:]],
             # The curve above is truncated; these two are not.
             "peak_equity": self.peak_equity,
             "max_drawdown_pct": self.max_drawdown_pct,
@@ -1277,7 +1305,15 @@ class PaperBroker:
                                       {"source": source, "fee": fee, "clientOrderId": coid,
                                        "requested": float(qty),
                                        "unfilled": max(0.0, float(qty) - filled_qty),
-                                       "partial_fill": filled_qty < float(qty) - 1e-12}))
+                                       "partial_fill": filled_qty < float(qty) - 1e-12,
+                                       # The account has to be able to audit itself:
+                                       # `fee`/`qty` are in the pair's quote currency, so
+                                       # without these three fields a reconciliation of
+                                       # `cash` against the ledger needs the FX rate of a
+                                       # past moment, which nothing recorded.
+                                       "size_usd": round(notional_usd, 2),
+                                       "quote_rate": rate,
+                                       "fee_usd": round(fee_usd, 6)}))
         self._mark_equity_minute()
         self.save()
         return pos
@@ -1385,6 +1421,9 @@ class PaperBroker:
         self._mark_equity_minute()
         self.orders.append(OrderEvent(time.time(), kind, pos.symbol, pos.side, sold_qty, spx,
                                       {"reason": reason, "pnl": pnl_net, "fee": fee_out,
+                                       "size_usd": round(notional_out / rate, 2),
+                                       "quote_rate": rate,
+                                       "fee_usd": round(fee_out_usd, 6),
                                        "risk_pnl": risk_pnl,
                                        "risk_resume_baseline_pnl": allocated_resume_baseline,
                                        "position_id": pos.id,
@@ -1455,6 +1494,9 @@ class PaperBroker:
                     changed = True
                     self.orders.append(OrderEvent(time.time(), "tp1", pos.symbol, pos.side, sold_qty, spx,
                                                   {"pnl_pct": diff, "pnl": pnl_tp1, "fee": fee_tp1,
+                                                   "size_usd": round(notional_tp1 / rate, 2),
+                                                   "quote_rate": rate,
+                                                   "fee_usd": round(fee_tp1 / rate, 6),
                                                    "risk_pnl": risk_pnl_tp1,
                                                    "risk_resume_baseline_pnl": allocated_resume_baseline_tp1,
                                                    "position_id": pos.id,
@@ -1496,6 +1538,15 @@ class PaperBroker:
             self.save()
 
     def _mark_equity_minute(self):
+        """Re-price open legs, and append a curve point at most once a minute.
+
+        The name promised a minute and the code appended on every call — and
+        `evaluate_positions` calls this once per position tick (`TICK_S` = 8 s).
+        With `save()` keeping 500 points the curve therefore held ~67 minutes,
+        which is why a 20.7 % drawdown read as −0.06 % off the curve. The mark
+        itself still happens on every tick (`self.equity` is what the risk gates
+        size against); only the *history* is throttled.
+        """
         # Mark open legs to the last observed price (not to their entry cost).
         open_val = sum(
             (1.0 if p.side == "buy" else -1.0)
@@ -1510,7 +1561,10 @@ class PaperBroker:
         # One place updates the high-water mark, so every path that moves equity
         # (fill, partial exit, close, tick) keeps the same numbers.
         self._track_drawdown(current_eq)
-        self.equity_curve.append((time.time(), current_eq))
+        now = time.time()
+        last = float(self.equity_curve[-1][0]) if self.equity_curve else 0.0
+        if not self.equity_curve or now - last >= EQUITY_MARK_MIN_S:
+            self.equity_curve.append((now, current_eq))
 
     def _track_drawdown(self, equity: float) -> None:
         """Raise the high-water mark, or deepen the recorded drawdown.

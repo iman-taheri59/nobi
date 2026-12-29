@@ -34,22 +34,30 @@ def test_backup_round_trip_is_complete_and_excludes_environment(tmp_path):
     _database(auth, "auth-before")
     _database(live, "live-before")
 
-    archive = sb.create_backup(tmp_path / "backup.zip", journal, auth, live)
+    paper = tmp_path / "paper_state.json"
+    paper.write_text(json.dumps({"equity": 99_000.0, "cash": 90_000.0, "orders": []}),
+                     encoding="utf-8")
+
+    archive = sb.create_backup(tmp_path / "backup.zip", journal, auth, live, paper)
     with zipfile.ZipFile(archive) as zipped:
         assert set(zipped.namelist()) == {
-            "manifest.json", "journal.db", "auth.db", "live_execution.db"
+            "manifest.json", "journal.db", "auth.db", "live_execution.db",
+            "paper_state.json",
         }
         manifest = json.loads(zipped.read("manifest.json"))
         assert manifest["contains_secrets"] is False
-        assert manifest["format"] == 2
+        assert manifest["format"] == 3
+        assert manifest["files"]["paper_state.json"]["kind"] == "json"
 
     journal.unlink()
     auth.unlink()
     live.unlink()
-    sb.restore_backup(archive, journal, auth, live, force=True, offline=True)
+    paper.unlink()
+    sb.restore_backup(archive, journal, auth, live, paper, force=True, offline=True)
     assert _value(journal) == "journal-before"
     assert _value(auth) == "auth-before"
     assert _value(live) == "live-before"
+    assert json.loads(paper.read_text(encoding="utf-8"))["equity"] == 99_000.0
 
 
 def test_restore_is_explicitly_destructive(tmp_path):

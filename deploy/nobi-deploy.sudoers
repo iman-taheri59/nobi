@@ -37,7 +37,7 @@
 #   sudo visudo -cf /etc/sudoers.d/nobi-deploy
 # (the release's update script never installs this file; it is an OS admin act,
 # like nobi-status.sudoers and the helper units.)
-# The exact `--ref` pins are cumulative per release: v2.5.8, v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0, v3.2.0, v3.2.1, v3.3.0, v3.3.1 and v3.3.2 below.
+# The exact `--ref` pins are cumulative per release: v2.5.8, v2.5.9, v2.5.10, v2.6.0, v3.0.0, v3.1.0, v3.2.0, v3.2.1, v3.3.0, v3.3.1, v3.3.2 and v3.3.3 below.
 # A deploy never removes old pins; the box owner re-installs this file per release.
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits
@@ -150,6 +150,18 @@ deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --v
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.3.2
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.3.2 --accept-unit-change
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.3.2 --accept-unit-change
+
+# v3.3.3: the state-backup unit gains `--paper`, so this release changes a unit
+# file the updater installs — `--accept-unit-change` is the shape that will be
+# used. The other seven are pinned because sudo-rs matches argv exactly.
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.3.3
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.3.3
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.3.3 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.3.3 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.3.3
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.3.3
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --ref v3.3.3 --accept-unit-change
+deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --yes --backup --verify --keep-local-edits --ref v3.3.3 --accept-unit-change
 
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --ref v3.3.1
 deploy ALL=(root) NOPASSWD: /opt/nobi/scripts/update_arvan.sh --check --keep-local-edits --ref v3.3.1

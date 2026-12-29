@@ -28,7 +28,16 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_JOURNAL = Path(os.getenv("NBX_JOURNAL_DB") or ROOT / "server" / "journal.db")
 DEFAULT_AUTH = Path(os.getenv("NBX_AUTH_DB") or ROOT / "server" / "auth.db")
 DEFAULT_LIVE = Path(os.getenv("NBX_LIVE_DB") or ROOT / "server" / "live_execution.db")
-FORMAT_VERSION = 2
+#: The paper account. Not a database: one JSON document that holds the equity,
+#: the open legs, the trade ledger and the kill-switch latch. It was left out of
+#: every archive until 2026-12-29 while `backup.state` kept reporting `ok` and
+#: `verified: true` about the three databases — so the one file that answers
+#: "what happened to the account?" had no copy anywhere. It does now.
+DEFAULT_PAPER = Path(os.getenv("NBX_PAPER_STATE") or "/srv/nobi-data/paper_state.json")
+#: 2 -> 3: adds `paper_state.json` (a JSON document, so `verify_archive` must not
+#: run SQLite's integrity check on it; the manifest records `kind` per file).
+FORMAT_VERSION = 3
+PAPER_MEMBER = "paper_state.json"
 
 #: Where the daily job writes. A *relative* default is right for a developer and
 #: wrong for a deployment, so the deployment overrides it with ``NBX_BACKUP_DIR``
@@ -75,9 +84,20 @@ def _snapshot(source: Path, destination: Path) -> None:
             raise RuntimeError(f"snapshot integrity check failed for {source}")
 
 
+def _paper_meta(source: Path) -> dict[str, object]:
+    """Prove the paper-state document is a non-empty JSON object before archiving."""
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"paper state is not readable JSON: {type(exc).__name__}") from exc
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("paper state is not a non-empty JSON object")
+    return {"kind": "json", "sha256": _sha256(source), "bytes": source.stat().st_size}
+
+
 def create_backup(
     output: Path, journal: Path = DEFAULT_JOURNAL, auth: Path = DEFAULT_AUTH,
-    live: Path = DEFAULT_LIVE,
+    live: Path = DEFAULT_LIVE, paper: Path | None = None,
 ) -> Path:
     sources = (journal.resolve(), auth.resolve(), live.resolve())
     if len(set(sources)) != 3:
@@ -96,10 +116,26 @@ def create_backup(
         tmp = Path(raw_tmp)
         files = {"journal.db": journal, "auth.db": auth, "live_execution.db": live}
         manifest_files: dict[str, dict[str, object]] = {}
+        extra: dict[str, Path] = {}
         for name, source in files.items():
             snap = tmp / name
             _snapshot(source, snap)
-            manifest_files[name] = {"sha256": _sha256(snap), "bytes": snap.stat().st_size}
+            manifest_files[name] = {"kind": "sqlite", "sha256": _sha256(snap),
+                                    "bytes": snap.stat().st_size}
+        # The paper account is one JSON document, not a database: it is copied
+        # rather than snapshotted, and `verify_archive` parses it instead of
+        # running SQLite's integrity check on it.
+        paper_src = Path(paper if paper is not None else DEFAULT_PAPER).expanduser()
+        if paper_src.is_file():
+            snap = tmp / PAPER_MEMBER
+            shutil.copy2(paper_src, snap)
+            manifest_files[PAPER_MEMBER] = _paper_meta(snap)
+            extra[PAPER_MEMBER] = snap
+        else:
+            # Loud, not fatal: losing the journal archive because the account file
+            # moved would trade one gap for a worse one. The status record carries
+            # `paper_state: {present: false}` so the gap is visible from /api/health.
+            manifest_files[PAPER_MEMBER] = {"present": False, "missing": str(paper_src)}
         manifest = {
             "format": FORMAT_VERSION,
             "created_at": datetime.now(UTC).isoformat(),
@@ -117,7 +153,7 @@ def create_backup(
         try:
             with os.fdopen(fd, "w+b") as file:
                 with zipfile.ZipFile(file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                    for name in ("manifest.json", *files):
+                    for name in ("manifest.json", *files, *extra):
                         archive.write(tmp / name, name)
                 file.flush()
                 os.fsync(file.fileno())
@@ -201,6 +237,11 @@ def verify_archive(archive_path: Path) -> dict[str, object]:
                 raise ValueError("manifest lists no files")
             files: dict[str, dict[str, object]] = {}
             for name, meta in recorded.items():
+                if (meta or {}).get("present") is False:
+                    # Absent at backup time; the manifest says so and there is
+                    # nothing to verify. Reported, never silently skipped.
+                    files[str(name)] = {"present": False}
+                    continue
                 path = _safe_member(archive, str(name), tmp)
                 digest = _sha256(path)
                 expected = str((meta or {}).get("sha256") or "")
@@ -208,9 +249,19 @@ def verify_archive(archive_path: Path) -> dict[str, object]:
                     raise ValueError(f"checksum mismatch for {name}")
                 size = path.stat().st_size
                 if size == 0:
-                    raise ValueError(f"empty archived database: {name}")
+                    what = "file" if name == PAPER_MEMBER else "database"
+                    raise ValueError(f"empty archived {what}: {name}")
                 if meta.get("bytes") is not None and int(meta["bytes"]) != size:
                     raise ValueError(f"size mismatch for {name}")
+                if meta.get("kind") == "json" or name.endswith(".json"):
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"archived JSON is corrupt: {name}") from exc
+                    if not isinstance(payload, dict) or not payload:
+                        raise ValueError(f"archived JSON is not a non-empty object: {name}")
+                    files[name] = {"sha256": digest, "bytes": size, "keys": len(payload)}
+                    continue
                 with contextlib.closing(sqlite3.connect(
                     path.resolve().as_uri() + "?mode=ro", uri=True,
                 )) as conn:
@@ -332,6 +383,7 @@ def restore_backup(
     journal: Path = DEFAULT_JOURNAL,
     auth: Path = DEFAULT_AUTH,
     live: Path = DEFAULT_LIVE,
+    paper: Path | None = None,
     *,
     force: bool = False,
     offline: bool = False,
@@ -349,8 +401,17 @@ def restore_backup(
             if archive_format not in (1, FORMAT_VERSION) or manifest.get("product") != "nobitrader":
                 raise ValueError("unsupported backup format")
             names = ["journal.db", "auth.db"]
-            if archive_format == FORMAT_VERSION:
+            if archive_format >= 2:
                 names.append("live_execution.db")
+            # A v3 archive may hold the paper account. Restore it with the rest:
+            # restoring the databases while leaving a newer, inconsistent
+            # paper_state.json behind is how an account loses its own history.
+            paper_in_archive = (
+                archive_format >= 3 and PAPER_MEMBER in archive.namelist()
+                and (manifest.get("files", {}).get(PAPER_MEMBER, {}).get("present") is not False)
+            )
+            if paper_in_archive:
+                names.append(PAPER_MEMBER)
             extracted: dict[str, Path] = {}
             for name in names:
                 path = _safe_member(archive, name, tmp)
@@ -358,7 +419,16 @@ def restore_backup(
                 if not expected or not secrets_compare(_sha256(path), str(expected)):
                     raise ValueError(f"checksum mismatch for {name}")
                 if path.stat().st_size == 0:
-                    raise ValueError(f"empty archived database: {name}")
+                    what = "file" if name == PAPER_MEMBER else "database"
+                    raise ValueError(f"empty archived {what}: {name}")
+                if name == PAPER_MEMBER:
+                    try:
+                        if not isinstance(json.loads(path.read_text(encoding="utf-8")), dict):
+                            raise ValueError("not an object")
+                    except ValueError as exc:
+                        raise ValueError("archived paper state is corrupt") from exc
+                    extracted[name] = path
+                    continue
                 with contextlib.closing(sqlite3.connect(
                     path.resolve().as_uri() + "?mode=ro", uri=True,
                 )) as conn:
@@ -366,13 +436,16 @@ def restore_backup(
                     if not result or result[0] != "ok":
                         raise ValueError(f"database integrity check failed for {name}")
                 extracted[name] = path
-        destinations = {"journal.db": journal, "auth.db": auth, "live_execution.db": live}
+        destinations = {"journal.db": journal, "auth.db": auth, "live_execution.db": live,
+                        PAPER_MEMBER: Path(paper if paper is not None else DEFAULT_PAPER).expanduser()}
         targets = [destinations[name].resolve() for name in extracted]
         if len(set(targets)) != len(targets):
             raise ValueError("restore destinations must be distinct")
         if archive_path.resolve() in targets:
             raise ValueError("archive cannot also be a restore destination")
         for target in targets:
+            if target.name == PAPER_MEMBER:
+                continue
             if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
                 raise ValueError("SQLite sidecars exist; stop/checkpoint all writers before offline restore")
         # Stage ALL replacements and undo copies before replacing the first DB.
@@ -433,7 +506,14 @@ def _human(result: dict[str, object]) -> str:
     parts = [str(archive)]
     verified = result.get("verify")
     if isinstance(verified, dict) and verified.get("ok"):
-        parts.append(f"verified={len(verified.get('files') or {})}db")
+        checked = (verified.get("files") or {}).values()
+        dbs = sum(1 for f in checked if isinstance(f, dict) and "tables" in f)
+        docs = sum(1 for f in checked if isinstance(f, dict) and "keys" in f)
+        parts.append(f"verified={dbs}db" + (f"+{docs}file" if docs else ""))
+        missing = [n for n, f in (verified.get("files") or {}).items()
+                   if isinstance(f, dict) and f.get("present") is False]
+        if missing:
+            parts.append("MISSING=" + ",".join(missing))
     pruned = result.get("prune")
     if isinstance(pruned, dict):
         parts.append(f"pruned={len(pruned.get('deleted') or [])}"
@@ -444,7 +524,8 @@ def _human(result: dict[str, object]) -> str:
 def _daily_backup(args: argparse.Namespace) -> int:
     """One run of the daily job: snapshot, prove it, prune, and say what happened."""
     try:
-        archive = create_backup(args.output, args.journal, args.auth, args.live)
+        archive = create_backup(args.output, args.journal, args.auth, args.live,
+                                getattr(args, "paper", None))
         result: dict[str, object] = {"ok": True, "archive": str(archive),
                                      "bytes": archive.stat().st_size}
         if args.verify:
@@ -488,10 +569,19 @@ def _daily_backup(args: argparse.Namespace) -> int:
     pruned_block = result.get("prune")
     kept_names = pruned_block.get("kept") if isinstance(pruned_block, dict) else None
     gone_names = pruned_block.get("deleted") if isinstance(pruned_block, dict) else None
+    verify_block = result.get("verify")
+    verified_files: dict[str, object] = (verify_block.get("files") or {}
+                                         if isinstance(verify_block, dict) else {})
+    paper_entry = verified_files.get(PAPER_MEMBER)
+    paper_entry = paper_entry if isinstance(paper_entry, dict) else {}
     write_status(args.output, {
         "ok": True,
         "archive": Path(str(result["archive"])).name,
         "bytes": result.get("bytes"),
+        "paper_state": {
+            "present": bool(paper_entry.get("bytes")),
+            "bytes": paper_entry.get("bytes"),
+        },
         "verified": bool(isinstance(result.get("verify"), dict)),
         "pruned": len(gone_names or []),
         "kept": len(kept_names or []),
@@ -516,6 +606,10 @@ def main(argv: list[str] | None = None) -> int:
     backup.add_argument("--journal", type=Path, default=DEFAULT_JOURNAL)
     backup.add_argument("--auth", type=Path, default=DEFAULT_AUTH)
     backup.add_argument("--live", type=Path, default=DEFAULT_LIVE)
+    # Opt-in by default: the unit passes it explicitly so the path is visible in
+    # `systemctl cat`, and so a moved data directory is a one-line change.
+    backup.add_argument("--paper", type=Path, default=None,
+                        help=f"paper state JSON to archive (default: env NBX_PAPER_STATE or {DEFAULT_PAPER})")
     # On by default: an unverified archive is a hypothesis, and the whole point of
     # a timer is that no operator is watching.
     backup.add_argument("--verify", dest="verify", action="store_true", default=True,
@@ -542,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument("--journal", type=Path, required=True)
     restore.add_argument("--auth", type=Path, required=True)
     restore.add_argument("--live", type=Path, required=True)
+    restore.add_argument("--paper", type=Path, default=None,
+                         help="where to put paper_state.json from a v3 archive")
     restore.add_argument("--force", action="store_true")
     restore.add_argument("--offline", action="store_true",
                          help="attest that the service and ALL database writers are stopped")
@@ -567,7 +663,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(prune(args.output, keep_daily=args.keep_daily,
                                keep_weekly=args.keep_weekly), ensure_ascii=False, default=str))
         return 0
-    restore_backup(args.archive, args.journal, args.auth, args.live, force=args.force, offline=args.offline)
+    restore_backup(args.archive, args.journal, args.auth, args.live, args.paper,
+                   force=args.force, offline=args.offline)
     print("restore complete; restart nobitrader before accepting traffic")
     return 0
 

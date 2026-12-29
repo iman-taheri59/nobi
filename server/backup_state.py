@@ -99,6 +99,12 @@ def read(*, now: datetime | None = None, path: Path | None = None) -> dict[str, 
         "verified": payload.get("verified"),
         "pruned": payload.get("pruned"),
         "kept": payload.get("kept"),
+        # Whether the archive contains the paper account (`paper_state.json`).
+        # Before 2026-12-29 it never did, while this block still said
+        # verified: true — so "the backup is fine" and "the account's history has
+        # a copy" were two different claims reported as one. Now the second one
+        # has its own field.
+        "paper_state": payload.get("paper_state"),
         "alert": payload.get("alert"),
         "host": payload.get("host"),
     }
@@ -106,6 +112,10 @@ def read(*, now: datetime | None = None, path: Path | None = None) -> dict[str, 
         block["error"] = payload.get("error")
     if state == "stale":
         block["detail"] = f"last successful run was {block['age_s']} s ago (limit {STALE_AFTER_S} s)"
+    paper = block.get("paper_state")
+    if isinstance(paper, dict) and paper.get("present") is False:
+        block["detail"] = ("archive does not contain the paper account "
+                           "(paper_state.json missing at backup time)")
     return block
 
 

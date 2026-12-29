@@ -43,14 +43,22 @@ EnvironmentFile=-/etc/nobi/nobi.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 
-# The three paths below are the deployment layout documented in
+# The four paths below are the deployment layout documented in
 # docs/deploy-arvan-cloud.md ("where the state lives"). If this box keeps them
-# somewhere else, these three lines — and nothing else — move with them.
+# somewhere else, these lines — and nothing else — move with them.
+#
+# --paper is the paper account: one JSON document holding the equity, the open
+# legs, the trade ledger and the kill-switch latch. Until 2026-12-29 this job
+# archived the three databases and not this file, so the only copy of what the
+# account had actually done was the live one, on the box that was being backed
+# up. It is JSON, not SQLite: `verify` parses it instead of running an
+# integrity check on it.
 ExecStart=/opt/nobi/.venv/bin/python /opt/nobi/scripts/state_backup.py backup \
     --output /srv/nobi-data/backup \
     --journal /srv/nobi-data/journal.db \
     --auth /srv/nobi-data/auth.db \
     --live /srv/nobi-data/live_execution.db \
+    --paper /srv/nobi-data/paper_state.json \
     --verify --keep-daily 7 --keep-weekly 4 --notify --json
 
 Nice=10
