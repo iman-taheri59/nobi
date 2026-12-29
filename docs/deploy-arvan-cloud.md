@@ -740,6 +740,11 @@ sudo cp /opt/nobi/deploy/nobi-state-backup.service /etc/systemd/system/
 sudo cp /opt/nobi/deploy/nobi-state-backup.timer   /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now nobi-state-backup.timer
+# یک بار در نصب. از نسخهٔ ۳.۳.۴ به بعد، آپدیت‌ها این دو فایل را هم هم‌گام
+# نگه می‌دارند: اگر نسخهٔ نصب‌شده با نسخهٔ مخزن فرق کند، `update_arvan.sh`
+# تفاوت را نشان می‌دهد و فقط با `--accept-unit-change` جایگزین می‌کند (یونیتی
+# که روی این ماشین نصب نشده باشد هرگز ساخته نمی‌شود؛ فعال‌کردن تایمر یک تصمیم
+# است، نه اثر جانبی آپدیت).
 
 # تأیید نصب و زمان اجرای بعدی:
 systemctl list-timers --all | grep nobi-state-backup

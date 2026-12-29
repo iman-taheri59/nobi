@@ -2,7 +2,7 @@
 
 [فارسی](README.md) · **English**
 
-Working version: **3.3.3** · last deployed version: 3.3.2. See [versioning and GitHub releases](releases.en.md) and the
+Working version: **3.3.4** · last deployed version: 3.3.3. See [versioning and GitHub releases](releases.en.md) and the
 [changelog](../CHANGELOG.en.md).
 
 ## Documentation map
