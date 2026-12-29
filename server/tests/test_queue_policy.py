@@ -277,7 +277,7 @@ def test_journal_uses_scored_bar_not_a_second_candle_fetch(wired, monkeypatch):
 
 
 @pytest.mark.parametrize("book_price,error", [
-    (106.0, "execution-plan-invalid:"),  # TP1 crossed only at execution
+    (106.0, "execution-fill-past-tp1:"),  # TP1 crossed only at execution
     (102.0, "execution-rr-too-low:"),  # TP1 still above entry; TP2 R:R too low
 ])
 def test_queue_market_fill_revalidates_unchanged_targets(wired, monkeypatch, book_price, error):

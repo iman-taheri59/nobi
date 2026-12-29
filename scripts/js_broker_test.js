@@ -358,11 +358,16 @@ check('third consecutive stop halts the fourth browser backtest entry', () => {
 
 /* Execution geometry must use signed distances and preserve rejected accounts. */
 check('execution-plan guard rejects wrong-side targets, low TP2 RR and explicit zero', () => {
+  /* 3.3.5 — four faults, four names. The target that sits behind the fill is
+   * drift, not a malformed plan, and saying so is the whole point of the split. */
   const cases = [
-    ['buy', 95, 99, 110, 'execution-plan-invalid'],
-    ['sell', 105, 101, 90, 'execution-plan-invalid'],
+    ['buy', 95, 99, 110, 'execution-fill-past-tp1'],
+    ['sell', 105, 101, 90, 'execution-fill-past-tp1'],
     ['buy', 95, 106, 107, 'execution-rr-too-low'],
     ['sell', 105, 94, 93, 'execution-rr-too-low'],
+    ['buy', 100, 106, 110, 'execution-stop-behind-fill'],
+    ['sell', 100, 94, 90, 'execution-stop-behind-fill'],
+    ['buy', 95, 111, 110, 'execution-targets-inverted'],
     ['buy', 0, 106, 110, 'execution-plan-invalid'],
     ['buy', 95, 0, 110, 'execution-plan-invalid'],
     ['buy', 95, 106, 0, 'execution-plan-invalid'],

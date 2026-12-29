@@ -43,23 +43,24 @@ def account_snapshot(broker):
                           broker.positions, broker.equity_curve))
 
 
-@pytest.mark.parametrize("side,stop,tp1,tp2", [
-    ("buy", 95, 99.9, 110),  # TP1 behind actual fill
-    ("buy", 95, 100, 110),  # TP1 exactly at entry
-    ("buy", 100, 106, 110),
-    ("buy", 101, 106, 110),
-    ("buy", 95, 111, 110),
-    ("sell", 105, 100.1, 90),
-    ("sell", 105, 100, 90),
-    ("sell", 100, 94, 90),
-    ("sell", 99, 94, 90),
-    ("sell", 105, 89, 90),
+@pytest.mark.parametrize("side,stop,tp1,tp2,code", [
+    ("buy", 95, 99.9, 110, paper_trading.FILL_PAST_TP1),   # TP1 behind actual fill
+    ("buy", 95, 100, 110, paper_trading.FILL_PAST_TP1),    # TP1 exactly at entry
+    ("buy", 100, 106, 110, paper_trading.STOP_BEHIND_FILL),
+    ("buy", 101, 106, 110, paper_trading.STOP_BEHIND_FILL),
+    ("buy", 95, 111, 110, paper_trading.TARGETS_INVERTED),
+    ("sell", 105, 100.1, 90, paper_trading.FILL_PAST_TP1),
+    ("sell", 105, 100, 90, paper_trading.FILL_PAST_TP1),
+    ("sell", 100, 94, 90, paper_trading.STOP_BEHIND_FILL),
+    ("sell", 99, 94, 90, paper_trading.STOP_BEHIND_FILL),
+    ("sell", 105, 89, 90, paper_trading.TARGETS_INVERTED),
 ])
-def test_wrong_side_or_reversed_levels_leave_account_untouched(broker, side, stop, tp1, tp2):
+def test_wrong_side_or_reversed_levels_leave_account_untouched(broker, side, stop, tp1, tp2, code):
+    """3.3.5 — one cause, one code. Four faults used to share one sentence."""
     before = account_snapshot(broker)
     pos = asyncio.run(broker.place_limit("TESTUSDT", side, 1, 100, stop, tp1, tp2, "QUEUE"))
     assert pos is None
-    assert broker.last_error.startswith("execution-plan-invalid:")
+    assert broker.last_error.startswith(code + ":")
     assert account_snapshot(broker) == before
     assert [e.kind for e in broker.orders] == ["reject"]
     assert broker.orders[-1].extra["source"] == "QUEUE"
@@ -184,7 +185,9 @@ def test_market_slippage_can_invalidate_previously_valid_tp1(broker, monkeypatch
     monkeypatch.setattr(broker, "_execution_price", execution)
     before = account_snapshot(broker)
     assert asyncio.run(broker.place_limit("TESTUSDT", "buy", 1, None, 95, 106, 120, "QUEUE")) is None
-    assert broker.last_error.startswith("execution-plan-invalid:")
+    # The plan was valid at 100; the fill walked past TP1. That is drift, not a
+    # malformed plan, and 3.3.5 gives it its own name.
+    assert broker.last_error.startswith("execution-fill-past-tp1:")
     assert broker.orders[-1].price > 106  # book walk plus modelled slip
     assert account_snapshot(broker) == before
 
