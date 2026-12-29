@@ -2,7 +2,7 @@
 
 [فارسی](releases.md) · **English**
 
-The working version is **3.3.4**; the last deployed version is 3.3.3. Publish only after CI for that exact commit is green and explicit approval is obtained. Check Releases for actual publication status.
+The working version is **3.3.5**; the last deployed version is 3.3.3. Publish only after CI for that exact commit is green and explicit approval is obtained. Check Releases for actual publication status.
 `VERSION` is the source of truth for the release number; the tag name is exactly `v`
 plus that number.
 

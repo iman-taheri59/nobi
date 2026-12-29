@@ -623,7 +623,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="nobiTrader",
-    version="3.3.4",
+    version="3.3.5",
     lifespan=lifespan,
 )
 
@@ -5296,6 +5296,53 @@ _AUTO_APPROVE_STATE: dict[str, Any] = {
     "counters_since": None,
 }
 
+#: 3.3.5 — one refusal row per (symbol, tf, code, candle), not one per tick.
+#: Production evidence (2026-12-29): a single stale candidate wrote 82
+#: `queue-signal-expired` rows across 82 minutes, and the 19-minute armed window
+#: turned 8 real decisions into 119 journal rows. Counting attempts is not
+#: counting signals, and the orders page could not tell the two apart.
+REFUSAL_AUDIT_REPEAT_S = max(0.0, float(os.getenv("NBX_REFUSAL_AUDIT_REPEAT_S", "1800")))
+#: key → [last audit ts, suppressed repeats]. Process-local, like the counters.
+_REFUSAL_AUDIT_SEEN: dict[tuple[str, str, str, int], list[float]] = {}
+
+
+def _refusal_candle(symbol: str, tf: str) -> int:
+    """The candle a refusal belongs to; 0 when the scan has not marked one."""
+    try:
+        bar = float((_cached.get("signals_bars", {}).get(tf) or {}).get(symbol) or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    return int(bar)
+
+
+def _audit_refusal_once(action: str, actor: str, symbol: str, tf: str, reason: str,
+                        **detail: Any) -> bool:
+    """Write a blocked row at most once per candle per code. Returns wrote-or-not.
+
+    The reason string carries live prices, so rows are bucketed on the code that
+    precedes ``:`` — the same bucketing `refused_by_reason` uses. Suppression
+    loses nothing: how many ticks agreed travels as `suppressed_repeats` on the
+    next row that is written.
+    """
+    code = str(reason or "unknown").split(":", 1)[0][:60]
+    key = (symbol.upper(), tf, code, _refusal_candle(symbol, tf))
+    now = time.time()
+    entry = _REFUSAL_AUDIT_SEEN.get(key)
+    if entry is not None and now - entry[0] < REFUSAL_AUDIT_REPEAT_S:
+        entry[1] += 1
+        return False
+    suppressed = 0 if entry is None else int(entry[1])
+    _REFUSAL_AUDIT_SEEN[key] = [now, 0]
+    if len(_REFUSAL_AUDIT_SEEN) > 512:
+        for stale in [k for k, v in _REFUSAL_AUDIT_SEEN.items()
+                      if now - v[0] > 2 * REFUSAL_AUDIT_REPEAT_S]:
+            _REFUSAL_AUDIT_SEEN.pop(stale, None)
+    audit(action, actor=actor, result="blocked",
+          detail={"symbol": symbol, "tf": tf, "reason": reason,
+                  **({"suppressed_repeats": suppressed} if suppressed else {}), **detail})
+    return True
+
+
 AUTO_INTERVAL_S = max(5.0, float(os.getenv("NBX_AUTO_INTERVAL_S", "60")))
 #: After any attempt (placed or refused) a symbol is left alone for this long.
 #: Without it a rejected plan is retried every tick, filling the audit with the
@@ -5476,23 +5523,13 @@ async def auto_tick(tf: str = "15m") -> dict:
         if not snap:
             out["skipped"] += 1
             out["rejected"].append({"symbol": sym, "reason": "timeframe-unavailable"})
-            audit(
-                "paper.order.auto",
-                actor="auto",
-                result="blocked",
-                detail={"symbol": sym, "tf": tf, "reason": "timeframe-unavailable"},
-            )
+            _audit_refusal_once("paper.order.auto", "auto", sym, tf, "timeframe-unavailable")
             continue
         refusal = _auto_signal_refusal(sym, tf, now)
         if refusal:
             out["skipped"] += 1
             out["rejected"].append({"symbol": sym, "reason": refusal})
-            audit(
-                "paper.order.auto",
-                actor="auto",
-                result="blocked",
-                detail={"symbol": sym, "tf": tf, "reason": refusal},
-            )
+            _audit_refusal_once("paper.order.auto", "auto", sym, tf, refusal)
             continue
         if (snap.get("direction") or "").upper() != "LONG":
             out["skipped"] += 1
@@ -5522,12 +5559,7 @@ async def auto_tick(tf: str = "15m") -> dict:
             # size the order against a number in the wrong currency.
             out["skipped"] += 1
             out["rejected"].append({"symbol": sym, "reason": "no-fx-rate"})
-            audit(
-                "paper.order.auto",
-                actor="auto",
-                result="blocked",
-                detail={"symbol": sym, "reason": "no-fx-rate"},
-            )
+            _audit_refusal_once("paper.order.auto", "auto", sym, tf, "no-fx-rate")
             continue
         equity_quote = usd(eq).to_irt(rate).amount
         plan = risk.evaluate(sym, "buy", entry, atr, tf, equity_quote=equity_quote, preview=True)
@@ -5729,12 +5761,11 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             out["refused"].append({"symbol": _sym, "reason": reason, **extra})
             if not write_audit:
                 return
-            audit(
-                "paper.order.auto-approve",
-                actor="auto-approve",
-                result="blocked",
-                detail={"symbol": _sym, "tf": tf, "reason": reason, **extra},
-            )
+            # 3.3.5 — the tick payload still carries every refusal, the journal
+            # carries each one once per candle. One stale candidate used to write
+            # a row every 60 s for as long as it stayed in the top five.
+            _audit_refusal_once("paper.order.auto-approve", "auto-approve", _sym, tf, reason,
+                                **extra)
 
         # Same gates the row shows, read before touching the order path.
         current = _queue_context(sym, tf, "buy")

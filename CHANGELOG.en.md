@@ -2,6 +2,40 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 3.3.5
+
+This release **includes 3.3.4, which was never deployed on its own** — the
+entries below cover both batches. Based on live measurement on 29 December 2026
+over one 19-minute armed window (95 candidate evaluations, 8 refusals, 0 orders).
+
+- **Every refusal now has its own name:** the four geometry faults shared one
+  `execution-plan-invalid` sentence, so the log could not tell "the stop is on
+  the wrong side of the fill" from "the price walked through TP1 before we paid
+  for it". `execution-stop-behind-fill`, `execution-fill-past-tp1` and
+  `execution-targets-inverted` are now separate, and `execution-plan-invalid` is
+  kept for unusable numbers (zero/negative/NaN) only. The distinction matters
+  because the second case is **drift**, not a malformed plan: in the live data
+  all six plans were exactly 2.0R and the fill landed 0.56–1.88R past the plan
+  entry. The JavaScript implementation (`nbx-core.js`) and the Python/JS parity
+  test were updated in the same commit.
+- **One refusal, one row:** blocked rows in `audit_log` are now written once per
+  `(symbol, timeframe, code, candle)`. Before, a single stale candidate wrote a
+  row every 60 seconds — 82 `queue-signal-expired` rows across 82 minutes, and
+  8 real decisions that had become 119 rows. The count of ticks that agreed is
+  not lost: it travels as `suppressed_repeats` on the next row that is written.
+  `NBX_REFUSAL_AUDIT_REPEAT_S` (default 1800) sets the ceiling.
+- **Size to the book, or an explicit refusal (off by default):** when the
+  risk-sized quantity is deeper than the book, the order used to pay for the walk
+  and then die at the TP2 floor. With `NBX_EXEC_SIZE_TO_RR=1` the quantity is
+  reduced to the largest one that still clears `MIN_RR` on TP2, and when that
+  quantity is below `NBX_EXEC_MIN_NOTIONAL_USD` (default 100 USD) the order is
+  refused as `execution-depth-too-thin` with the numbers attached (`max_qty`,
+  `max_notional`, `min_notional`). It is off by default because shrinking a
+  position is a trading decision, not a bug fix.
+- Limit orders are never resized (their price is already capped) and the queue
+  preview reports the same reduction, so it cannot promise a size the broker
+  will take back.
+
 ## 3.3.4
 
 - **The update now keeps the units beside the service in step too:** on 29

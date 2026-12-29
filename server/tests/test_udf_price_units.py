@@ -139,7 +139,7 @@ def test_captured_book_rejects_wrong_units_and_rechecks_correct_unit_rr(tmp_path
         event = broker.orders[-1]
         assert event.price == 21798
         if old_scale:
-            assert broker.last_error.startswith("execution-plan-invalid:")
+            assert broker.last_error.startswith("execution-fill-past-tp1:")
             assert plan.tp1 < event.price
         else:
             assert broker.last_error.startswith("execution-rr-too-low:")

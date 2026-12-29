@@ -54,6 +54,31 @@ RATE_TTL_S = max(5.0, float(os.getenv("NBX_RATE_TTL_S", "300")))
 SLIP_BPS = 6
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """A boolean knob, off unless the operator spelled it on."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on", "y"}
+
+
+#: 3.3.5 — size-to-R:R. Production evidence (2026-12-29, the whole 19-minute
+#: armed window: 95 candidate evaluations, 8 refusals, 0 orders): every plan was
+#: 2.0R *at its plan entry*, but the book walk for the risk-sized quantity
+#: filled 0.56–1.88R above it, so each order died at the TP2 floor after paying
+#: for the walk. The plan was never the problem; the size was more than the book
+#: could absorb. When this is on, the quantity is reduced to the largest one the
+#: book can fill inside `MIN_RR`, and below `EXEC_MIN_NOTIONAL_USD` the order is
+#: refused as `execution-depth-too-thin` with the numbers attached.
+#:
+#: OFF by default on purpose: shrinking a position is a trading decision, not a
+#: bug fix. The mechanism ships, the behaviour changes the day an operator sets
+#: `NBX_EXEC_SIZE_TO_RR=1`.
+EXEC_SIZE_TO_RR = _env_flag("NBX_EXEC_SIZE_TO_RR", False)
+#: The smallest reduced order worth the fee, the click and the heat.
+EXEC_MIN_NOTIONAL_USD = max(0.0, float(os.getenv("NBX_EXEC_MIN_NOTIONAL_USD", "100")))
+
+
 def _fee_pct(symbol: str) -> float:
     """Per-leg fee for ``symbol``'s quote market, as a fraction of notional.
 
@@ -94,6 +119,20 @@ EQUITY_MARK_MIN_S = 60.0
 EQUITY_CURVE_POINTS = 2000
 
 
+#: 3.3.5 — the four ways a plan can fail against an executable fill, as
+#: separate codes. They used to share `execution-plan-invalid`, so production
+#: read one sentence for four different faults and the operator could not tell
+#: "the stop is on the wrong side of the fill" from "the price ran through TP1
+#: before we could pay for it". The last one is the common case on a moving
+#: book and it is *not* a malformed plan, which is exactly why it needed its own
+#: name: `execution-fill-past-tp1` names the drift, not the signal.
+PLAN_LEVELS_INVALID = "execution-plan-invalid"
+STOP_BEHIND_FILL = "execution-stop-behind-fill"
+FILL_PAST_TP1 = "execution-fill-past-tp1"
+TARGETS_INVERTED = "execution-targets-inverted"
+PLAN_GEOMETRY_CODES = frozenset({STOP_BEHIND_FILL, FILL_PAST_TP1, TARGETS_INVERTED})
+
+
 def _execution_plan_error(side: str, entry: float, stop: float, tp1: float,
                           tp2: float) -> tuple[str | None, float | None]:
     """Validate the unchanged plan against the rounded, executable fill.
@@ -101,17 +140,24 @@ def _execution_plan_error(side: str, entry: float, stop: float, tp1: float,
     A fresh signal/approval clock cannot guarantee executable target geometry.
     In particular, abs(reward) would turn a target behind entry into a profit.
     The shared policy uses TP2, not TP1; fees are modelled separately.
+
+    3.3.5 — each geometry fault returns its own code, so the audit line says
+    which side of the plan the fill landed on instead of one generic sentence.
     """
     if side not in ("buy", "sell") or any(
         not math.isfinite(v) or v <= 0 for v in (entry, stop, tp1, tp2)
     ):
-        return "execution-plan-invalid", None
+        return PLAN_LEVELS_INVALID, None
     direction = 1 if side == "buy" else -1
     distance = direction * (entry - stop)
     reward1 = direction * (tp1 - entry)
     reward2 = direction * (tp2 - entry)
-    if distance <= 0 or reward1 <= 0 or reward2 < reward1:
-        return "execution-plan-invalid", None
+    if distance <= 0:
+        return STOP_BEHIND_FILL, None
+    if reward1 <= 0:
+        return FILL_PAST_TP1, None
+    if reward2 < reward1:
+        return TARGETS_INVERTED, None
     rr = reward2 / distance
     # Decimal prices at exactly MIN_RR can lose a few ulps on subtraction.
     if rr < MIN_RR and not math.isclose(rr, MIN_RR, rel_tol=1e-12, abs_tol=1e-12):
@@ -998,6 +1044,81 @@ class PaperBroker:
             return 0.0, 0.0
         return cost / filled_qty, filled_qty
 
+    # --------- size to the R the book can still deliver ----------
+    async def _fit_fill_to_rr(self, symbol: str, side: str, qty: float,
+                              stop: float, tp1: float, tp2: float
+                              ) -> tuple[float, float] | None:
+        """Largest quantity whose book fill still clears ``MIN_RR`` on TP2.
+
+        The average price of a book walk is monotone in quantity, so bisection
+        is exact here. Returns ``(fill_price, qty)`` for the biggest order that
+        fits, or ``None`` when even the touch is already past the floor — the
+        answer the caller turns into ``execution-depth-too-thin``.
+        """
+        try:
+            ob = await self.client.get_orderbook(symbol)
+        except Exception as exc:  # preview/place already fail closed on no book
+            log.info("size-to-rr: no book for %s (%s)", symbol, exc)
+            return None
+        rows: list[tuple[float, float]] = []
+        for level in (ob.get("asks") if side == "buy" else ob.get("bids")) or []:
+            try:
+                p, a = float(level[0]), float(level[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if math.isfinite(p) and math.isfinite(a) and p > 0 and a > 0:
+                rows.append((p, a))
+        if not rows:
+            return None
+
+        def quote_for(amount: float) -> tuple[float, float]:
+            cost = 0.0
+            filled = 0.0
+            for p, a in rows:
+                take = min(a, amount - filled)
+                if take <= 0:
+                    break
+                cost += p * take
+                filled += take
+                if filled >= amount:
+                    break
+            if filled <= 0:
+                return 0.0, 0.0
+            avg = cost / filled
+            slip = avg * SLIP_BPS / 10000
+            return (avg + slip if side == "buy" else avg - slip), filled
+
+        def clears(price: float, amount: float) -> bool:
+            price = round_price(price, symbol)
+            amount = truncate_amount(amount, symbol)
+            if price <= 0 or amount <= 0:
+                return False
+            bad, _ = _execution_plan_error(side, price, stop, tp1, tp2)
+            return bad is None
+
+        # Probe the touch with a quantity the pair can actually express: a
+        # 1e-12 sentinel truncates to zero on every market and would report
+        # "nothing fits" even when the best level is perfectly usable.
+        probe = min(float(qty), rows[0][1])
+        touch_price, touch_filled = quote_for(probe)
+        if not clears(touch_price, touch_filled):
+            return None
+        lo, hi = 0.0, min(float(qty), sum(a for _, a in rows))
+        full_price, full_qty = quote_for(hi)
+        if clears(full_price, full_qty) and full_qty >= hi - 1e-12:
+            return round_price(full_price, symbol), truncate_amount(full_qty, symbol)
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            price, amount = quote_for(mid)
+            if amount >= mid - 1e-12 and clears(price, amount):
+                lo = mid
+            else:
+                hi = mid
+        price, amount = quote_for(lo)
+        if not clears(price, amount):
+            return None
+        return round_price(price, symbol), truncate_amount(amount, symbol)
+
     # --------- shared execution quote ----------
     async def _execution_quote(self, symbol: str, side: str, qty: float,
                                price: float | None, stop: float | None,
@@ -1046,9 +1167,41 @@ class PaperBroker:
         tp1_px = tp1 if tp1 is not None else fill_price * (1.04 if side == "buy" else 0.96)
         tp2_px = tp2 if tp2 is not None else fill_price * (1.06 if side == "buy" else 0.94)
         reason, execution_rr = _execution_plan_error(side, fill_price, stop_px, tp1_px, tp2_px)
-        return {"reason": reason, "fill_price": fill_price, "filled_qty": filled_qty,
-                "mid_at_submit": mid_at_submit, "execution": execution,
-                "execution_rr": execution_rr, "stop": stop_px, "tp1": tp1_px, "tp2": tp2_px}
+        size_reduced: dict[str, Any] | None = None
+        if (reason == "execution-rr-too-low" and EXEC_SIZE_TO_RR
+                and execution_rr is not None and price is None):
+            # A market order that cannot carry its own R:R is a size problem,
+            # not a plan problem: ask the book for the biggest order it can
+            # fill inside the floor, and say exactly why if there is none.
+            fit = await self._fit_fill_to_rr(symbol, side, qty, stop_px, tp1_px, tp2_px)
+            notional = 0.0 if fit is None else fit[0] * fit[1]
+            if fit is None or notional < EXEC_MIN_NOTIONAL_USD:
+                return {"reason": "execution-depth-too-thin", "fill_price": fill_price,
+                        "filled_qty": 0.0, "mid_at_submit": mid_at_submit,
+                        "execution": execution, "execution_rr": execution_rr,
+                        "stop": stop_px, "tp1": tp1_px, "tp2": tp2_px,
+                        "requested_qty": qty,
+                        "max_qty": None if fit is None else fit[1],
+                        "max_notional": round(notional, 2),
+                        "min_notional": EXEC_MIN_NOTIONAL_USD}
+            size_reduced = {
+                "requested_qty": round(qty, 10),
+                "qty": round(fit[1], 10),
+                "requested_notional": round(fill_price * filled_qty, 2),
+                "notional": round(notional, 2),
+            }
+            fill_price, filled_qty = fit
+            reason, execution_rr = _execution_plan_error(
+                side, fill_price, stop_px, tp1_px, tp2_px
+            )
+        out: dict[str, Any] = {
+            "reason": reason, "fill_price": fill_price, "filled_qty": filled_qty,
+            "mid_at_submit": mid_at_submit, "execution": execution,
+            "execution_rr": execution_rr, "stop": stop_px, "tp1": tp1_px, "tp2": tp2_px,
+        }
+        if size_reduced is not None:
+            out["size_reduced"] = size_reduced
+        return out
 
     async def execution_preview(self, symbol: str, side: str, qty: float,
                                 stop: float | None = None, tp1: float | None = None,
@@ -1108,6 +1261,10 @@ class PaperBroker:
             "stop": quote.get("stop"), "tp1": quote.get("tp1"), "tp2": quote.get("tp2"),
             "execution": quote.get("execution"),
             "mid_at_submit": quote.get("mid_at_submit") or None,
+            # 3.3.5 — present only when the book forced a smaller order, so
+            # the queue can say "reduced to fit the book" instead of showing a
+            # size the operator never chose.
+            **({"size_reduced": quote["size_reduced"]} if "size_reduced" in quote else {}),
         }
         reason = quote.get("reason")
         if reason:
@@ -1115,6 +1272,26 @@ class PaperBroker:
         return {**out, "executable": True, "blocked_by": None}
 
     # --------- order lifecycle ----------
+    @staticmethod
+    def _refusal_extra(quote: dict[str, Any], reason: str, detail: str, levels: dict[str, Any],
+                       execution_rr: float | None, execution: str, source: str) -> dict[str, Any]:
+        """The reject payload, plus the numbers that make a thin book actionable.
+
+        `execution-depth-too-thin` is the one refusal an operator can act on
+        without reading the code: it says what the book could take, what the
+        account considers worth placing, and therefore how far apart the two
+        are. Without them the sentence reads like a bug.
+        """
+        extra: dict[str, Any] = {"reason": reason, "detail": detail, **levels,
+                                 "rr": execution_rr, "min_rr": MIN_RR,
+                                 "execution": execution, "source": source}
+        for key in ("requested_qty", "max_qty", "max_notional", "min_notional"):
+            if key in quote:
+                extra[key] = quote[key]
+        if "size_reduced" in quote:
+            extra["size_reduced"] = quote["size_reduced"]
+        return extra
+
     def record_refusal(self, symbol: str, side: str, reason: str, *, source: str = "QUEUE",
                        qty: float = 0.0, price: float = 0.0, extra: dict | None = None) -> None:
         """2.5.2 — a refusal decided *before* the broker (queue clock, stale
@@ -1183,9 +1360,8 @@ class PaperBroker:
             levels = {k: v if math.isfinite(v) else str(v)
                       for k, v in {"stop": stop_px, "tp1": tp1_px, "tp2": tp2_px}.items()}
             self.orders.append(OrderEvent(time.time(), "reject", symbol, side, qty, fill_price,
-                                          {"reason": reason, "detail": detail, **levels,
-                                           "rr": execution_rr, "min_rr": MIN_RR,
-                                           "execution": execution, "source": source}))
+                                          self._refusal_extra(quote, reason, detail, levels,
+                                                              execution_rr, execution, source)))
             self.save()
             return None
         notional = fill_price * filled_qty
@@ -1303,6 +1479,8 @@ class PaperBroker:
                                        "requested": float(qty)}))
         self.orders.append(OrderEvent(time.time(), "fill", symbol, side, filled_qty, fill_price,
                                       {"source": source, "fee": fee, "clientOrderId": coid,
+                                       **({"size_reduced": quote["size_reduced"]}
+                                          if "size_reduced" in quote else {}),
                                        "requested": float(qty),
                                        "unfilled": max(0.0, float(qty) - filled_qty),
                                        "partial_fill": filled_qty < float(qty) - 1e-12,
