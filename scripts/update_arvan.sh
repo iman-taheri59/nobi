@@ -503,6 +503,7 @@ runas "$APP_DIR/.venv/bin/python" -c 'import fastapi, uvicorn, pandas; print("  
 # checkout. Without this step such a fix never reaches a deployed host.
 step "checking the installed systemd unit and helper files"
 refresh_unit=0
+aux_pending=0
 # The checkout is chowned to the service user ($SERVICE_USER), and this script
 # runs as root. Installing a unit *from the checkout* therefore lets a
 # compromised service account choose what root executes on the next deploy:
@@ -510,35 +511,86 @@ refresh_unit=0
 # The installer already treats its own templates as untrusted for this reason
 # ("Templates MUST NOT be read from the checkout"). A unit change is now a
 # deliberate, separate step instead of a side effect of `git pull`.
-unit_differs=0
-if [ -f "$UNIT_DIR/$SERVICE.service" ]; then
-  if ! cmp -s "$APP_DIR/deploy/$SERVICE.service" "$UNIT_DIR/$SERVICE.service"; then
-    unit_differs=1
-    printf '    the installed unit differs from deploy/%s.service\n' "$SERVICE"
-  else
-    printf '    unit unchanged\n'
-  fi
-else
-  unit_differs=2
-  warn "no $UNIT_DIR/$SERVICE.service — one has to be installed"
+#
+# Which units: the service this script is about, plus every *.service / *.timer
+# in deploy/ that is ALREADY INSTALLED on this host. The second half is not
+# decoration. On 29 December 2026 release 3.3.3 added `--paper` to
+# deploy/nobi-state-backup.service; that deploy printed `unit unchanged`,
+# because this step only ever compared $SERVICE.service, and the box kept
+# running the previous ExecStart for a timer nobody looks at until the nightly
+# job fails to include the file it was written to protect. The same silent
+# drift applies to the archive watchdog and every other timer in deploy/.
+#
+# Two rules keep the fix from becoming a new risk:
+#   * a unit that is not installed here is never created — installing is the
+#     installer's job, and enabling a timer is a decision, not a side effect;
+#   * a unit that IS installed is only replaced with --accept-unit-change, the
+#     same gate the service unit has always used.
+#: Override to restrict the step, e.g. AUX_UNITS="nobi-state-backup.service".
+#: Unset or empty means "discover from the checkout".
+aux_list="${AUX_UNITS-}"
+if [ -z "${AUX_UNITS-}" ]; then
+  for f in "$APP_DIR"/deploy/*.service "$APP_DIR"/deploy/*.timer; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f")"
+    [ "$name" = "$SERVICE.service" ] && continue
+    aux_list="$aux_list $name"
+  done
 fi
-if [ "$unit_differs" -eq 1 ]; then
-  printf '\n  Proposed change to %s/%s.service (checkout -> /etc):\n' "$APP_DIR/deploy" "$SERVICE"
-  diff -u "$UNIT_DIR/$SERVICE.service" "$APP_DIR/deploy/$SERVICE.service" 2>/dev/null \
-    | sed 's/^/    /' | head -60 || true
-  printf '\n'
-  if [ "$ACCEPT_UNIT_CHANGE" -eq 1 ]; then
-    refresh_unit=1
-    warn "installing the new unit (--accept-unit-change was given)"
-  else
-    warn "NOT installing it. Review the diff above, then re-run with --accept-unit-change."
-    warn "the service keeps running the unit currently in $UNIT_DIR."
+
+for unit_file in "$SERVICE.service" $aux_list; do
+  src="$APP_DIR/deploy/$unit_file"
+  dst="$UNIT_DIR/$unit_file"
+  if [ ! -f "$src" ]; then
+    # A unit the release does not ship cannot be compared at all.
+    [ "$unit_file" = "$SERVICE.service" ] && warn "deploy/$unit_file is missing from the checkout"
+    continue
   fi
-elif [ "$unit_differs" -eq 2 ]; then
-  # Nothing to protect: there is no installed unit to overwrite, and refusing
-  # here would leave a host that cannot be installed at all.
-  refresh_unit=1
-  printf '    installing the unit (no existing one to preserve)\n'
+  unit_differs=0
+  if [ -f "$dst" ]; then
+    if ! cmp -s "$src" "$dst"; then
+      unit_differs=1
+      printf '    the installed %s differs from deploy/%s\n' "$unit_file" "$unit_file"
+    else
+      printf '    %s unchanged\n' "$unit_file"
+    fi
+  else
+    unit_differs=2
+    if [ "$unit_file" = "$SERVICE.service" ]; then
+      warn "no $dst — one has to be installed"
+    fi
+  fi
+  if [ "$unit_differs" -eq 1 ]; then
+    printf '\n  Proposed change to %s/%s (checkout -> /etc):\n' "$APP_DIR/deploy" "$unit_file"
+    diff -u "$dst" "$src" 2>/dev/null | sed 's/^/    /' | head -60 || true
+    printf '\n'
+    if [ "$ACCEPT_UNIT_CHANGE" -eq 1 ]; then
+      # `daemon-reload` follows in step 8, which is what makes this take effect
+      # for a unit that systemd already has loaded.
+      install -m 644 "$src" "$dst"
+      printf '    installed the new %s\n' "$unit_file"
+      if [ "$unit_file" = "$SERVICE.service" ]; then
+        refresh_unit=1
+      fi
+    else
+      aux_pending=$((aux_pending + 1))
+      warn "NOT installing $unit_file. Review the diff above, then re-run with --accept-unit-change."
+    fi
+  elif [ "$unit_differs" -eq 2 ] && [ "$unit_file" = "$SERVICE.service" ]; then
+    # Nothing to protect: there is no installed unit to overwrite, and refusing
+    # here would leave a host that cannot be installed at all.
+    refresh_unit=1
+    printf '    installing the unit (no existing one to preserve)\n'
+  elif [ "$unit_differs" -eq 2 ]; then
+    # An auxiliary unit this host never installed. Creating it here would enable
+    # something (a timer, a watchdog) as a side effect of an update.
+    printf '    %s is not installed on this host; not creating it\n' "$unit_file"
+  fi
+done
+
+if [ "$aux_pending" -gt 0 ]; then
+  warn "$aux_pending installed unit(s) kept their current version — the service still runs,"
+  warn "but they are not the ones this release ships. Re-run with --accept-unit-change."
 fi
 
 # Same trust question for the other root-owned copies. A root helper taken from
@@ -578,9 +630,11 @@ if [ "$root_pending" -gt 0 ]; then
 fi
 
 if [ "$refresh_unit" -eq 1 ]; then
+  # The two paths that installed nothing inline: a host with no unit at all, and
+  # the accepted-diff case above (this copy is then a no-op, and cheap).
   install -m 644 "$APP_DIR/deploy/$SERVICE.service" "$UNIT_DIR/$SERVICE.service"
   mkdir -p "$DATA_DIR"   # ReadWritePaths must exist or the unit fails to start
-  printf '    installed the new unit\n'
+  printf '    %s is installed\n' "$SERVICE.service"
 fi
 
 # --------------------------------------------------------------------------- #

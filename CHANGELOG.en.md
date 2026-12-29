@@ -2,6 +2,24 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## 3.3.4
+
+- **The update now keeps the units beside the service in step too:** on 29
+  December 2026 release 3.3.3 added `--paper` to
+  `deploy/nobi-state-backup.service`. The deploy log said `unit unchanged` and the
+  box kept running the previous `ExecStart`, because step 7 of `update_arvan.sh`
+  only ever compared `$SERVICE.service`. The same silent drift applies to the
+  archive watchdog and every other timer in `deploy/`: the unit lives in `/etc`,
+  not in the tree, so `git pull` never sees it. Every `*.service`/`*.timer` in
+  `deploy/` that **is installed on this host** is now compared, its diff is shown
+  before the decision, and it is replaced only with `--accept-unit-change` — the
+  same gate the service unit has always had. A unit this host never installed is
+  never created: enabling a timer is a decision, not a side effect of an update.
+- Four behavioural tests on the existing `full_install` harness (a change is
+  reported and not installed without the flag, installed with it and followed by
+  `daemon-reload`, an uninstalled unit is never created, and an identical unit
+  says `unchanged`).
+
 ## 3.3.3
 
 Five fixes from the 29 December 2026 review of live data. All five share one

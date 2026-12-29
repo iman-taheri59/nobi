@@ -243,6 +243,10 @@ def full_install(tmp_path):
     (upstream / ".gitignore").write_text(".venv/\nlate.txt\n", encoding="utf-8")
     (upstream / "deploy").mkdir()
     (upstream / "deploy" / "nobi.service").write_text("unit\n", encoding="utf-8")
+    # An auxiliary unit, the shape that drifted on 29 Dec 2026: the release's
+    # copy changed, the installed one did not.
+    (upstream / "deploy" / "nobi-state-backup.service").write_text(
+        "backup unit, no --paper\n", encoding="utf-8")
     old = commit(upstream, "old")
     install = tmp_path / "install"
     subprocess.run(["git", "clone", "-q", str(upstream), str(install)], check=True)
@@ -412,3 +416,80 @@ def test_full_untracked_collision_with_other_edit_never_stashes(full_install):
     assert (install / "new-untracked.txt").read_text(encoding="utf-8") == "precious local\n"
     assert not list(data.glob("local-edits-*.patch"))
     assert not events.exists() or "backup " not in events.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# An auxiliary unit is as invisible to `git pull` as the service unit
+# --------------------------------------------------------------------------- #
+# Release 3.3.3 added `--paper` to deploy/nobi-state-backup.service. The box
+# kept the old ExecStart and the deploy log said `unit unchanged`, because the
+# step compared only $SERVICE.service. These three tests are the behaviour that
+# was missing: report, gate, and never create what was never installed.
+
+def _aux(install, unit, text="aux unit\n"):
+    """Ship `unit` in the checkout and install `text` as the installed copy."""
+    (install / "deploy" / unit).write_text(text, encoding="utf-8")
+
+
+def test_a_differing_auxiliary_unit_is_reported_and_not_installed_without_the_flag(full_install):
+    install, _data, _events, _old, _target, run = full_install
+    unit_dir = install.parent / "units"
+    _aux(install, "nobi-state-backup.service", "backup unit, with --paper\n")
+    (unit_dir / "nobi-state-backup.service").write_text("backup unit, no --paper\n",
+                                                       encoding="utf-8")
+
+    result = run("--yes", "--backup", "--ref", "v2", AUX_UNITS="nobi-state-backup.service")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "differs from deploy/nobi-state-backup.service" in result.stdout
+    # The change is shown before the decision, and the decision is "refuse".
+    assert "+backup unit, with --paper" in result.stdout
+    assert "NOT installing nobi-state-backup.service" in result.stdout
+    assert (unit_dir / "nobi-state-backup.service").read_text(
+        encoding="utf-8") == "backup unit, no --paper\n"
+
+
+def test_an_accepted_auxiliary_unit_change_is_installed_and_reloaded(full_install):
+    install, _data, events, _old, _target, run = full_install
+    unit_dir = install.parent / "units"
+    _aux(install, "nobi-state-backup.service", "backup unit, with --paper\n")
+    (unit_dir / "nobi-state-backup.service").write_text("backup unit, no --paper\n",
+                                                       encoding="utf-8")
+
+    result = run("--yes", "--backup", "--accept-unit-change", "--ref", "v2",
+                 AUX_UNITS="nobi-state-backup.service")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "installed the new nobi-state-backup.service" in result.stdout
+    assert (unit_dir / "nobi-state-backup.service").read_text(
+        encoding="utf-8") == "backup unit, with --paper\n"
+    # systemd only notices because step 8 reloads; the install alone is a file.
+    assert "systemctl daemon-reload" in events.read_text(encoding="utf-8")
+
+
+def test_an_auxiliary_unit_that_is_not_installed_is_never_created(full_install):
+    """Enabling a timer is a decision. An update is not that decision."""
+    install, _data, _events, _old, _target, run = full_install
+    unit_dir = install.parent / "units"
+    _aux(install, "nobi-archive-watchdog.timer", "timer\n")
+    _aux(install, "nobi-state-backup.service", "backup unit\n")
+    assert not (unit_dir / "nobi-state-backup.service").exists()
+
+    result = run("--yes", "--backup", "--accept-unit-change", "--ref", "v2")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "nobi-state-backup.service is not installed on this host; not creating it" in result.stdout
+    assert not (unit_dir / "nobi-state-backup.service").exists()
+
+
+def test_an_unchanged_auxiliary_unit_says_so(full_install):
+    install, _data, _events, _old, _target, run = full_install
+    unit_dir = install.parent / "units"
+    _aux(install, "nobi-state-backup.service", "same\n")
+    (unit_dir / "nobi-state-backup.service").write_text("same\n", encoding="utf-8")
+
+    result = run("--yes", "--backup", "--ref", "v2", AUX_UNITS="nobi-state-backup.service")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "nobi-state-backup.service unchanged" in result.stdout
+    assert "NOT installing" not in result.stdout
