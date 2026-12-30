@@ -2,6 +2,21 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **Decision record (no code or shipped-default change):** ADR-0061 records that the
+  live server's execution-default timeframe moved from 15m to 4h on 2026-12-30 under
+  operator approval: repricing the live journal put 15m `real` at −0.81R (28% win
+  rate) against a measured 0.68R round trip — more than any gross edge the ranking
+  can produce. The same ADR records the structural finding: the `composite` weights
+  (TA 0.55 · FA 0.25 · LIQ 0.20) remain timeframe-blind pending out-of-sample evidence,
+  because `ta`'s within-symbol timing IC measured negative at 15m (−0.11, even with
+  volatility held fixed) and `fa` is inherently a per-symbol constant; reweighting and
+  sign-flipping on historical data are explicitly rejected. The 4h proof is deferred
+  to a window ending 2026-01-06 under the ADR's three-clause rule (clause 3:
+  within-symbol composite IC on 4h ≥ −0.05). The size flag and queue auto-approval
+  remain off; the fee schedule is untouched.
+
 ## 3.3.5
 
 This release **includes 3.3.4, which was never deployed on its own** — the
