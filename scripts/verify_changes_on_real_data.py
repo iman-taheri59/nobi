@@ -45,8 +45,13 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO / "server"))
+REPO_DEFAULT = Path(__file__).resolve().parent.parent
+#: When the script is copied out of the repo (e.g. to /root on the server),
+#: `parent.parent` is not the repo — `--repo` points it at the checkout that
+#: holds the changed `server/` modules.
+REPO = REPO_DEFAULT if (REPO_DEFAULT / "server" / "queue_policy.py").exists() else None
+if REPO is not None:
+    sys.path.insert(0, str(REPO / "server"))
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -416,9 +421,26 @@ def main() -> int:
                     help="journal sqlite DB (full or compact slice — same schema)")
     ap.add_argument("--state", default=os.getenv("NBX_PAPER_STATE", "paper_state.json"),
                     help="paper_state.json path")
+    ap.add_argument("--repo", default=None,
+                    help="repo root holding server/ (required when the script "
+                         "is run from outside the repo, e.g. /root)")
     ap.add_argument("--tmp", default=None,
                     help="temp dir for the WP3 copy (default: a mkdtemp)")
     a = ap.parse_args()
+
+    global REPO
+    if a.repo:
+        repo = Path(a.repo).resolve()
+        if not (repo / "server" / "queue_policy.py").exists():
+            print(f"FATAL: {repo}/server/queue_policy.py not found — "
+                  "--repo must point at the nobi checkout")
+            return 1
+        REPO = repo
+        sys.path.insert(0, str(REPO / "server"))
+    if REPO is None:
+        print("FATAL: script must live in the repo's scripts/ dir, or pass "
+              "--repo /path/to/nobi")
+        return 1
 
     db_path = Path(a.db)
     state_path = Path(a.state)
