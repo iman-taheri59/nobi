@@ -32,6 +32,9 @@ ENV_FILE="${ENV_FILE:-/etc/nobi/nobi.env}"
 SERVICE_USER="${SERVICE_USER:-nobi}"
 SERVICE="${SERVICE:-nobi}"
 BRANCH="${BRANCH:-main}"
+#: Git remote name to fetch from. Defaults to "origin"; overridable so a
+#: mirror-based install can point elsewhere without editing the script.
+REMOTE="${REMOTE:-origin}"
 #: The exact ref to install. Empty means "whatever origin/$BRANCH is now".
 #: The deploy workflow validates a tag and then this script used to check out
 #: origin/main regardless — so a release could ship code that was never the
