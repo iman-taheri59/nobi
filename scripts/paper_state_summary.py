@@ -53,9 +53,11 @@ def main() -> int:
         dd = (eq / peak - 1) * 100 if peak else 0.0
     print(f"paper state  written {s.get('ts')}  file age {time.time() - datetime.fromisoformat(str(s.get('ts')).replace('Z', '+00:00')).timestamp():.0f}s"
           if s.get("ts") else "paper state  (no ts)")
+    epoch = int(s.get("ledger_epoch") or 1)
+    epoch_at = _ts(s.get("ledger_epoch_at")) if s.get("ledger_epoch_at") else "—"
     print(f"  equity {eq:,.2f} / start {start:,.2f}  ({(eq / start - 1) * 100 if start else 0:+.2f}%)  cash {float(s.get('cash') or 0):,.2f}"
           f"  peak {peak:,.2f} ({peak_source})  drawdown {(-abs(dd) if dd else 0.0):+.2f}%"
-          f"  curve points {len(curve)}")
+          f"  curve points {len(curve)}  ledger epoch {epoch} (since {epoch_at})")
     print(f"  halted {s.get('halted')}  reasons {s.get('halt_reasons') or []}")
     pos = s.get("positions") or {}
     open_ = {k: v for k, v in pos.items() if isinstance(v, dict) and v.get("state") in ("OPEN", "PARTIAL", "PENDING")}

@@ -96,6 +96,12 @@ def _fee_pct(symbol: str) -> float:
 #: across restarts — with no age limit (see `_retained_orders`).
 REALIZED_KINDS = frozenset({"tp1", "partial", "close"})
 
+#: Ledger-context events that explain the account itself (a ledger-reset
+#: re-bases `start_equity` and records why). They are not PnL, but they are
+#: part of the ledger a reader uses to answer "where did the money go", so
+#: they are retained without an age limit alongside the realized exits.
+LEDGER_KINDS = frozenset({"ledger-reset"})
+
 #: Event kinds that move **cash**. A fill spends cash and a close returns it, so
 #: these are what makes `start + Σpnl = cash + open_cost` checkable at all. They
 #: share a bounded budget with the realized ledger rather than the refusal tail.
@@ -235,7 +241,7 @@ class Position:
 @dataclass
 class OrderEvent:
     ts: float
-    kind: str           # submit|fill|partial|tp1|sl|close|reject
+    kind: str           # submit|fill|partial|tp1|sl|close|reject|ledger-reset
     symbol: str
     side: str
     qty: float
@@ -268,6 +274,14 @@ class PaperBroker:
         #: How long the curve actually goes back, so a reader can tell a metric
         #: that covers a month from one that covers an hour.
         self.curve_started_at: float = float(self.equity_curve[0][0])
+        #: Ledger epoch. Every `start_ledger_epoch()` call increments this and
+        #: re-bases `start_equity` to the current equity, so a fresh ledger can
+        #: start from the *real* balance instead of carrying an unexplained
+        #: gap between `start_equity` and `cash`. The old epoch's `start_equity`
+        # and the reset are recorded in the order ledger as a `ledger-reset`
+        # event, so the history is never silently erased.
+        self.ledger_epoch: int = 1
+        self.ledger_epoch_at: float = float(self.equity_curve[0][0])
         self.concurrent_limit = 5
         #: Latest USDT/IRT rate in Toman, and when it was read. The rate used to
         #: be cached forever: `if not self.usdt_irt` meant "fetch once, keep for
@@ -657,6 +671,9 @@ class PaperBroker:
     def _apply_state(self, raw: dict) -> None:
         """Copy a decoded state document into this broker."""
         self.start_equity = float(raw.get("start_equity", self.start_equity))
+        # Ledger epoch survives a restart; an older file without it is epoch 1.
+        self.ledger_epoch = max(1, int(raw.get("ledger_epoch", 1) or 1))
+        self.ledger_epoch_at = float(raw.get("ledger_epoch_at", 0.0) or 0.0)
         self.equity = raw.get("equity", self.equity)
         self.cash = raw.get("cash", self.cash)
         self.equity_curve = [tuple(x) for x in raw.get("equity_curve", [])]
@@ -836,12 +853,54 @@ class PaperBroker:
           the ledger. It is the only thing that should ever be thrown away.
         """
         realized = [e for e in self.orders if e.kind in REALIZED_KINDS]
+        ledger = [e for e in self.orders if e.kind in LEDGER_KINDS]
         executions = [e for e in self.orders if e.kind in EXECUTION_KINDS][-EXECUTION_TAIL:]
         refusals = [e for e in self.orders if e.kind == "reject"][-REJECT_TAIL:]
         # Same event object can only land in one bucket; the dict is here so an
         # event kind added later cannot be duplicated by two overlapping slices.
-        unique = {id(e): e for e in (*realized, *executions, *refusals)}
+        unique = {id(e): e for e in (*realized, *ledger, *executions, *refusals)}
         return sorted(unique.values(), key=lambda e: float(e.ts))
+
+    def start_ledger_epoch(self, new_start_equity: float, *, reason: str = "") -> dict:
+        """Begin a fresh ledger epoch at the given equity.
+
+        Re-bases `start_equity` (and the peak/drawdown) to the current real
+        balance, so `cash` and `start_equity` reconcile from this point on.
+        The previous epoch's `start_equity` and the reason are recorded as a
+        `ledger-reset` order event — the history is not erased, it is
+        contextualised. Returns a summary of what changed.
+
+        This is an operator action, not a routine call: it exists so an
+        account whose early history was lost (or whose ledger and cash have
+        drifted apart) can be re-based to the real balance with a recorded
+        reason, instead of carrying an unexplained gap forever.
+        """
+        if not math.isfinite(new_start_equity) or new_start_equity <= 0:
+            raise ValueError("new_start_equity must be a positive finite number")
+        old_start = self.start_equity
+        self.start_equity = float(new_start_equity)
+        self.equity = float(new_start_equity)
+        self.cash = float(new_start_equity)
+        self.peak_equity = float(new_start_equity)
+        self.max_drawdown_pct = 0.0
+        self.equity_curve = [(time.time(), float(new_start_equity))]
+        self.curve_started_at = float(self.equity_curve[0][0])
+        self.ledger_epoch += 1
+        self.ledger_epoch_at = float(self.equity_curve[0][0])
+        self.orders.append(OrderEvent(
+            time.time(), "ledger-reset", "—", "—", 0.0, 0.0,
+            {"reason": reason or "operator-rebase",
+             "previous_start_equity": round(old_start, 2),
+             "new_start_equity": round(float(new_start_equity), 2),
+             "ledger_epoch": self.ledger_epoch},
+        ))
+        self.save()
+        return {
+            "ledger_epoch": self.ledger_epoch,
+            "previous_start_equity": round(old_start, 2),
+            "new_start_equity": round(float(new_start_equity), 2),
+            "reason": reason or "operator-rebase",
+        }
 
     def save(self):
         """Write the account atomically: temp file, fsync, rename.
@@ -855,6 +914,8 @@ class PaperBroker:
         payload = json.dumps({
             "ts": datetime.now(UTC).isoformat(),
             "start_equity": self.start_equity,
+            "ledger_epoch": self.ledger_epoch,
+            "ledger_epoch_at": self.ledger_epoch_at,
             "equity": self.equity,
             "cash": self.cash,
             "equity_curve": [list(x) for x in self.equity_curve[-EQUITY_CURVE_POINTS:]],
@@ -1805,6 +1866,8 @@ class PaperBroker:
                 "profit_factor_display_cap": 99.99,
             },
             "start_equity": round(self.start_equity, 2),
+            "ledger_epoch": int(getattr(self, "ledger_epoch", 1) or 1),
+            "ledger_epoch_at": float(getattr(self, "ledger_epoch_at", 0.0) or 0.0),
             "openPositions": sum(1 for p in self.positions.values() if p.state != "CLOSED"),
             "cash": round(self.cash, 2),
             "equity": round(self.equity, 2),

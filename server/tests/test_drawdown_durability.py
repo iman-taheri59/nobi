@@ -128,3 +128,67 @@ def test_a_broker_built_without_init_still_reports_metrics():
     m = broker.metrics()
     assert m["max_drawdown"] == pytest.approx(0.0)
     assert m["peak_equity"] == pytest.approx(1000.0)
+
+
+def test_a_ledger_epoch_starts_at_one_and_survives_a_restart(tmp_path, monkeypatch):
+    """The ledger epoch starts at 1 and is persisted, so a restart does not
+    forget that a reset has happened."""
+    broker = _broker(tmp_path, monkeypatch)
+    assert broker.ledger_epoch == 1
+    broker.save()
+
+    monkeypatch.setattr(paper_trading, "PAPER_BROKER", None)
+    reloaded = _broker(tmp_path, monkeypatch)
+    assert reloaded.ledger_epoch == 1
+    assert reloaded.metrics()["ledger_epoch"] == 1
+
+
+def test_start_ledger_epoch_rebases_and_records_the_reason(tmp_path, monkeypatch):
+    """Re-bases start_equity to the real balance, zeroes peak/drawdown,
+    and writes a `ledger-reset` event that keeps the old start for the record."""
+    broker = _broker(tmp_path, monkeypatch)
+    broker._track_drawdown(120_000.0)
+    broker.equity = 96_000.0
+    broker.cash = 96_000.0
+    broker._track_drawdown(96_000.0)
+    assert broker.max_drawdown_pct == pytest.approx(20.0)
+
+    result = broker.start_ledger_epoch(79_239.99, reason="clean-start")
+
+    assert result["ledger_epoch"] == 2
+    assert result["previous_start_equity"] == pytest.approx(100_000.0)
+    assert result["new_start_equity"] == pytest.approx(79_239.99)
+    assert broker.ledger_epoch == 2
+    assert broker.start_equity == pytest.approx(79_239.99)
+    assert broker.cash == pytest.approx(79_239.99)
+    assert broker.peak_equity == pytest.approx(79_239.99)
+    assert broker.max_drawdown_pct == pytest.approx(0.0)
+    # The event is retained in the order ledger.
+    resets = [e for e in broker.orders if e.kind == "ledger-reset"]
+    assert len(resets) == 1
+    assert resets[0].extra["reason"] == "clean-start"
+    assert resets[0].extra["previous_start_equity"] == pytest.approx(100_000.0)
+
+
+def test_a_ledger_reset_is_retained_across_a_restart(tmp_path, monkeypatch):
+    """The `ledger-reset` event is in LEDGER_KINDS, so `save()` keeps it and a
+    restart still sees the epoch and its reason."""
+    broker = _broker(tmp_path, monkeypatch)
+    broker.start_ledger_epoch(50_000.0, reason="operator-rebase")
+    broker.save()
+
+    monkeypatch.setattr(paper_trading, "PAPER_BROKER", None)
+    reloaded = _broker(tmp_path, monkeypatch)
+    assert reloaded.ledger_epoch == 2
+    resets = [e for e in reloaded.orders if e.kind == "ledger-reset"]
+    assert len(resets) == 1
+    assert resets[0].extra["reason"] == "operator-rebase"
+
+
+def test_start_ledger_epoch_rejects_a_non_positive_equity(tmp_path, monkeypatch):
+    """A bad re-base is refused rather than corrupting the account."""
+    broker = _broker(tmp_path, monkeypatch)
+    with pytest.raises(ValueError):
+        broker.start_ledger_epoch(0.0)
+    with pytest.raises(ValueError):
+        broker.start_ledger_epoch(-5.0)
