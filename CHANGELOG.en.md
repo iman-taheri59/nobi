@@ -2,7 +2,7 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
-## Unreleased
+## 3.3.6
 
 - **Decision record (no code or shipped-default change):** ADR-0061 records that the
   live server's execution-default timeframe moved from 15m to 4h on 2026-12-30 under
