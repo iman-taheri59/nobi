@@ -177,6 +177,10 @@ def complete(
                 comp = None
             if comp is not None and math.isfinite(comp) and comp < queue_policy.MIN_COMPOSITE:
                 codes.append("score-low")
+            if queue_policy.MIN_ATR_PCT > 0.0:
+                atr_pct = queue_policy.atr_pct_of(snap)
+                if atr_pct is None or atr_pct < queue_policy.MIN_ATR_PCT:
+                    codes.append("atr-low")
             if "veto_cap" in snap:
                 codes.append("fa-veto")
             if (snap.get("regime_gate") or {}).get("would_block"):

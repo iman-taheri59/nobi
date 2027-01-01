@@ -938,6 +938,27 @@ def test_auto_refuses_a_signal_below_the_composite_floor(tmp_path, monkeypatch):
     assert [r["reason"] for r in res["rejected"]] == ["score-low"]
 
 
+def test_auto_refuses_a_signal_below_the_atr_floor(tmp_path, monkeypatch):
+    """The volatility admission floor (queue_policy.MIN_ATR_PCT) applies to
+    auto too: a quiet market cannot carry its round-trip cost."""
+    import importlib
+
+    import queue_policy as qp
+    monkeypatch.setenv("NBX_MIN_ATR_PCT", "2.5")
+    importlib.reload(qp)
+    try:
+        main, b = _auto_fixture(tmp_path, monkeypatch)
+        main.EXEC_MODE.symbols = {"BTCUSDT": "auto"}
+        # _auto_fixture has atr = 2% of price; the floor is 2.5%.
+        res = asyncio.run(main.auto_tick("15m"))
+        assert res["placed"] == 0
+        assert not b.positions
+        assert [r["reason"] for r in res["rejected"]] == ["atr-low"]
+    finally:
+        monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+        importlib.reload(qp)
+
+
 def test_auto_refuses_a_stale_signal_snapshot(tmp_path, monkeypatch):
     main, b = _auto_fixture(tmp_path, monkeypatch)
     main.EXEC_MODE.symbols = {"BTCUSDT": "auto"}
