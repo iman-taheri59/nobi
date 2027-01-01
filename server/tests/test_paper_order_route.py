@@ -226,6 +226,21 @@ def test_the_fill_is_tagged_with_who_placed_it(client, broker):
     assert fills and fills[-1].extra["source"] == "AUTO"
 
 
+def test_a_server_limit_price_places_a_limit_order(client, broker):
+    """`limit_price` (server-generated, from the auto-approve loop) becomes a
+    limit order at that price. A caller-supplied `price` would be refused by
+    the queue context, but the server-set field is the plan entry."""
+    r = client.post("/api/paper/order", json={
+        "symbol": "BTCUSDT", "qty": 0.01, "limit_price": 73_040.0,
+        "stop": 72_000.0, "tp1": 75_000.0, "tp2": 78_000.0, "source": "AUTO",
+    }).json()
+
+    assert r["ok"] is True, r.get("error")
+    pos = r["position"]
+    assert pos["entry_price"] == pytest.approx(73_040.0)
+    assert pos["execution"] == "limit"
+
+
 def test_a_risk_plan_from_the_queue_does_not_change_what_the_broker_decides(client, broker):
     """The queue sends the plan it previewed. The broker still runs its own
     gates — the hand-off is a hint, never an authorisation."""

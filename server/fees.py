@@ -77,7 +77,13 @@ DEFAULT_MARKET = "USDT"
 #: it is treated as a typo (percent written as a fraction, say) and refused.
 MAX_PER_LEG = 0.05
 
-CURRENT_SOURCE = "nobitex-pricing-2026-12-27"
+#: Source of the verified base-tier rates. Re-fetched from
+#: https://nobitex.ir/pricing on 2027-01-01: the **base** tier row (30-day
+#: volume < 100 M toman) reads IRT 0.25 %/0.25 % and USDT 0.10 %/0.13 %,
+#: i.e. exactly the published numbers already held in DEFAULTS — the
+#: baseline tier needed no change. A different tier's row is copied into the
+#: environment only when the operator's account volume moves it up.
+CURRENT_SOURCE = "nobitex-pricing-2027-01-01"
 
 
 def _valid_rate(value: Any) -> float | None:

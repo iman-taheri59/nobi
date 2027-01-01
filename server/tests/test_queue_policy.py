@@ -75,6 +75,58 @@ def test_composite_below_the_admission_floor_is_refused():
     assert at_floor["ok"]
 
 
+def test_atr_floor_is_off_by_default_and_lets_the_signal_through(monkeypatch):
+    """Without `NBX_MIN_ATR_PCT` the volatility filter does nothing."""
+    monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+    import importlib
+    importlib.reload(queue_policy)
+    assert queue_policy.MIN_ATR_PCT == 0.0
+    assert queue_policy.atr_pct_of(SIGNAL) == pytest.approx(2.0)  # 2.0 / 100 * 100
+    out = queue_policy.describe("BTCUSDT", "15m", SIGNAL, BAR, now=BAR + 1000)
+    assert out["ok"]
+    monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+    importlib.reload(queue_policy)  # restore the default for the rest of the module
+
+
+def test_atr_below_the_floor_is_refused_with_its_own_code(monkeypatch):
+    """A quiet market cannot carry its round-trip cost, whatever the score."""
+    monkeypatch.setenv("NBX_MIN_ATR_PCT", "1.5")
+    import importlib
+    importlib.reload(queue_policy)
+    assert queue_policy.MIN_ATR_PCT == 1.5
+    # SIGNAL has atr=2.0 on lastClose=100 -> 2.0%, which clears 1.5%.
+    assert queue_policy.describe("BTCUSDT", "15m", SIGNAL, BAR, now=BAR + 1000)["ok"]
+    quiet = {**SIGNAL, "risk": {"atr": 1.0}}   # 1.0% < 1.5%
+    out = queue_policy.describe("BTCUSDT", "15m", quiet, BAR, now=BAR + 1000)
+    assert out["error"] == "queue-signal-atr-low" and out["blocked"] is True
+    assert out["atr_pct"] == pytest.approx(1.0)
+    assert out["min_atr_pct"] == 1.5
+    monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+    importlib.reload(queue_policy)
+
+
+def test_atr_floor_never_admits_a_signal_with_no_computable_atr_pct(monkeypatch):
+    """A signal whose ATR% cannot be computed is refused, not passed.
+
+    Values that are missing/non-finite are caught earlier by the
+    `queue-signal-values-invalid` check — which is itself fail-closed. This
+    test pins that the ATR floor adds no *new* pass: with the floor on, a
+    signal that reaches the ATR check but has no usable ATR% (e.g. a negative
+    ATR that slipped past the positivity check) is still refused.
+    """
+    monkeypatch.setenv("NBX_MIN_ATR_PCT", "1.5")
+    import importlib
+    importlib.reload(queue_policy)
+    # atr_pct_of returns None for a non-positive ATR; describe's earlier
+    # positivity check already refuses it, so the ATR floor's own fail-closed
+    # branch is exercised via the helper directly.
+    assert queue_policy.atr_pct_of({"lastClose": 100.0, "risk": {"atr": 0.0}}) is None
+    assert queue_policy.atr_pct_of({"lastClose": 100.0, "risk": {"atr": -1.0}}) is None
+    assert queue_policy.atr_pct_of(None) is None
+    monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+    importlib.reload(queue_policy)
+
+
 @pytest.fixture()
 def wired(tmp_path, monkeypatch):
     now = [BAR + 1000]

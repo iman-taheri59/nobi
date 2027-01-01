@@ -13,9 +13,67 @@ import json
 import math
 import os
 import time
+from collections.abc import Mapping
 from typing import Any
 
 TF_SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "D": 86400}
+
+
+def _min_atr_pct() -> float:
+    """The volatility admission floor, env-overridable, fail-closed to 0 (off).
+
+    Evidence (live journal, k=3/H2, 2026-11-01..2026-12-31, 17 398 rows): the
+    round-trip cost in R is `fee% / d_pct` with `d_pct = K × ATR%`, so a tight
+    stop explodes it. Bucketing the same rows by ATR% of price:
+
+        USDT  ATR < 0.5%   net −0.47..−1.35 R      ATR ≥ 1.5%   net +0.20 R
+        IRT   ATR < 0.5%   net −0.47..−1.35 R      ATR ≥ 1.5%   net +0.09 R
+
+    The floor is a **filter on the admission axis**, not a reweighting: it
+    removes the low-volatility candidates whose cost exceeds any gross edge the
+    ranking can produce, and leaves the score untouched. It is off by default
+    because which ATR% band is tradeable is a trading decision that has to be
+    measured per installation, not a bug fix. An unparsable value keeps the
+    documented default — a silently different floor would move every queue
+    decision without saying so.
+    """
+    raw = os.getenv("NBX_MIN_ATR_PCT")
+    if raw is None or not str(raw).strip():
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(10.0, value))
+
+
+#: Minimum ATR% of price for a LONG to be admittable anywhere: queue describe,
+#: auto_tick, auto_approve. Produced as the `atr-low` reason in
+#: signal_cycles.complete so the ledger records why a row never became an order.
+#: 0.0 means the filter is off.
+MIN_ATR_PCT = _min_atr_pct()
+
+
+def atr_pct_of(signal: Mapping[str, Any] | None) -> float | None:
+    """ATR as a percent of the signal's last close, or None when unusable.
+
+    Fail-closed at the call site: a missing price or ATR is not a pass, it is
+    an unknown. ``None`` here means "cannot compute", never "below the floor".
+    """
+    if not signal:
+        return None
+    try:
+        raw_entry = signal.get("lastClose")
+        raw_atr = (signal.get("risk") or {}).get("atr")
+        entry = float(raw_entry) if raw_entry is not None else 0.0
+        atr = float(raw_atr) if raw_atr is not None else 0.0
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not (math.isfinite(entry) and entry > 0 and math.isfinite(atr) and atr > 0):
+        return None
+    return atr / entry * 100.0
 
 
 def _min_composite() -> float:
@@ -165,6 +223,17 @@ def describe(
             error = "queue-signal-score-low"
     if error:
         return {"ok": False, "blocked": True, "error": error}
+    if MIN_ATR_PCT > 0.0:
+        # Volatility admission floor (see `_min_atr_pct`): a LONG whose stop
+        # distance is a fraction of a percent cannot carry its own round-trip
+        # cost. The composite says nothing about this — it is a cost-of-entry
+        # filter, applied after the score so a high score on a quiet market is
+        # still refused, with its own code.
+        atr_pct = atr_pct_of(signal)
+        if atr_pct is None or atr_pct < MIN_ATR_PCT:
+            return {"ok": False, "blocked": True, "error": "queue-signal-atr-low",
+                    "atr_pct": None if atr_pct is None else round(atr_pct, 4),
+                    "min_atr_pct": MIN_ATR_PCT}
     assert step is not None and signal is not None
     # Changes within the same source candle must invalidate an old preview too.
     material = {

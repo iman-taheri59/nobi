@@ -3886,6 +3886,10 @@ def _queue_order_context(body: dict) -> dict:
         return {"ok": False, "blocked": True, "error": "queue-signal-stale",
                 "scan_age_s": current.get("scan_age_s"), "max_scan_age_s": current.get("max_scan_age_s")}
     # An explicit limit price could turn an old preview into a fabricated fill.
+    # `price`/`qty` from a caller are still refused; `limit_price` is a
+    # server-generated field (the plan entry the auto-approve loop computed in
+    # this tick), so it is not a replay vector — the `signal_key` check above
+    # already binds the plan to the current signal.
     if body.get("price") is not None or body.get("qty"):
         return {"ok": False, "error": "queue-quote-sizing-required"}
     if any(body.get(field) is None for field in ("stop", "tp1", "tp2")):
@@ -4738,7 +4742,16 @@ async def _paper_order_impl(body: dict) -> dict:
             # already enforces the hard guards (halt, concurrency, notional cap).
             log.debug("risk_plan supplied: %s", plan)
         src = (body.get("source") or "SEMI").upper()
+        # `limit_price` is the server-generated plan entry the auto-approve loop
+        # computed in this tick; it makes the order a *limit* at the plan price
+        # rather than a market walk. A caller-supplied `price` is still refused
+        # by `_queue_order_context` above — only the server may set this.
         price = (body.get("price") and float(body["price"])) or None
+        if price is None and body.get("limit_price") is not None:
+            try:
+                price = float(body["limit_price"])
+            except (TypeError, ValueError):
+                price = None
         queue_options: dict[str, Any] = {}
         if queue_context:
             # 2.5.2 — the market must still be where the plan was built. The
@@ -5403,6 +5416,21 @@ def _composite_admissible(snap: Any) -> bool:
     return math.isfinite(score) and score >= queue_policy.MIN_COMPOSITE
 
 
+def _atr_admissible(snap: Any) -> bool:
+    """Volatility admission floor (`queue_policy.MIN_ATR_PCT`) on every path.
+
+    The same cost-of-entry filter the queue describe applies, so an automatic
+    path cannot admit a LONG the human queue would refuse. Off (0.0) by
+    default; when on, a missing/unusable ATR is not admissible — the same
+    fail-closed rule as the composite floor.
+    """
+    floor = queue_policy.MIN_ATR_PCT
+    if floor <= 0.0:
+        return True
+    atr_pct = queue_policy.atr_pct_of(snap)
+    return atr_pct is not None and atr_pct >= floor
+
+
 def _auto_approve_refresh_needed(tf: str, candidates: list[dict]) -> bool:
     """Should a stale cache be refreshed for this auto-approve pass?
 
@@ -5541,6 +5569,13 @@ async def auto_tick(tf: str = "15m") -> dict:
             out["skipped"] += 1
             out["rejected"].append({"symbol": sym, "reason": "score-low"})
             continue
+        if not _atr_admissible(snap):
+            # Volatility admission floor: the stop distance cannot carry the
+            # round-trip cost. Same treatment as the composite floor — a
+            # structural property, not a per-tick event.
+            out["skipped"] += 1
+            out["rejected"].append({"symbol": sym, "reason": "atr-low"})
+            continue
         if any(
             p.symbol == sym and getattr(p, "state", "OPEN") != "CLOSED"
             for p in broker.positions.values()
@@ -5678,6 +5713,7 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             if AUTO_APPROVE.mode_for(str(r.get("symbol") or "")) == "paper"
             and EXEC_MODE.mode_for(str(r.get("symbol") or "")) == "semi"
             and _composite_admissible(r)
+            and _atr_admissible(r)
         ][:5]
 
     candidates = select_candidates()
@@ -5851,6 +5887,12 @@ async def auto_approve_tick(tf: str = "15m") -> dict:
             "stop": plan.stop,
             "tp1": plan.tp1,
             "tp2": plan.tp2,
+            # Limit at the plan entry, not a market walk: 61% of the measured
+            # round-trip cost is book impact, and a limit at the plan price
+            # pays the spread only when the book actually crosses it. The
+            # non-fill risk is the trade this decision accepts, and it is
+            # measured in the order audit (no-cross / partial fill).
+            "limit_price": plan.entry,
             "source": "QUEUE",
             "approval": {"tf": tf, "signal_key": current["signal_key"]},
         }

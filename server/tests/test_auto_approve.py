@@ -204,6 +204,17 @@ def test_with_the_switch_on_the_button_is_pressed_through_the_same_route(wired):
                for a in wired.audits)
 
 
+def test_the_auto_approve_order_is_a_limit_at_the_plan_entry(wired):
+    """The auto-approve loop places a limit at the plan entry, not a market
+    walk: the measured round-trip cost is dominated by book impact, and a
+    limit pays the spread only when the book crosses it."""
+    wired.store.set_default("paper", now=1000.0)
+    asyncio.run(wired.main.auto_approve_tick("15m"))
+    for body in wired.calls:
+        assert body["limit_price"] == 70_000.0   # the plan entry from the fake plan
+        assert "price" not in body                # caller price stays refused
+
+
 def test_a_symbol_flip_to_manual_excludes_it_from_auto_approval(wired):
     wired.store.set_default("paper", now=1000.0)
     wired.main.EXEC_MODE = types.SimpleNamespace(
@@ -227,6 +238,43 @@ def test_a_signal_below_the_composite_floor_is_never_a_candidate(wired):
     out = asyncio.run(wired.main.auto_approve_tick("15m"))
     assert [c["symbol"] for c in wired.calls] == ["BTCIRT"]
     assert out["considered"] == 1, out
+
+
+def test_a_signal_below_the_atr_floor_is_never_a_candidate(wired, monkeypatch):
+    """Admission floor (queue_policy.MIN_ATR_PCT): a quiet market cannot
+    carry its round-trip cost, whatever its composite."""
+    import importlib
+
+    import queue_policy as qp
+    monkeypatch.setenv("NBX_MIN_ATR_PCT", "2.0")
+    importlib.reload(qp)
+    try:
+        wired.store.set_default("paper", now=1000.0)
+        # _snap has atr=900 on lastClose=70000 -> 1.2857% < 2.0%.
+        out = asyncio.run(wired.main.auto_approve_tick("15m"))
+        assert wired.calls == []
+        assert out["considered"] == 0, out
+    finally:
+        monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+        importlib.reload(qp)
+
+
+def test_a_signal_above_the_atr_floor_is_still_a_candidate(wired, monkeypatch):
+    """The ATR floor filters, it does not block: a volatile signal still passes."""
+    import importlib
+
+    import queue_policy as qp
+    monkeypatch.setenv("NBX_MIN_ATR_PCT", "1.0")
+    importlib.reload(qp)
+    try:
+        wired.store.set_default("paper", now=1000.0)
+        # _snap has atr=900 on lastClose=70000 -> 1.2857% >= 1.0%.
+        out = asyncio.run(wired.main.auto_approve_tick("15m"))
+        assert out["placed"] == 2, out
+        assert {c["symbol"] for c in wired.calls} == {"BTCIRT", "ETHIRT"}
+    finally:
+        monkeypatch.delenv("NBX_MIN_ATR_PCT", raising=False)
+        importlib.reload(qp)
 
 
 def test_a_stale_plan_refuses_before_the_order_path(wired):

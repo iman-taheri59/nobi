@@ -2,6 +2,48 @@
 
 [فارسی](CHANGELOG.md) · **English**
 
+## Unreleased
+
+- **Decision record (no code or shipped-default change):** ADR-0061 records that the
+  live server's execution-default timeframe moved from 15m to 4h on 2026-12-30 under
+  operator approval: repricing the live journal put 15m `real` at −0.81R (28% win
+  rate) against a measured 0.68R round trip — more than any gross edge the ranking
+  can produce. The same ADR records the structural finding: the `composite` weights
+  (TA 0.55 · FA 0.25 · LIQ 0.20) remain timeframe-blind pending out-of-sample evidence,
+  because `ta`'s within-symbol timing IC measured negative at 15m (−0.11, even with
+  volatility held fixed) and `fa` is inherently a per-symbol constant; reweighting and
+  sign-flipping on historical data are explicitly rejected. The 4h proof is deferred
+  to a window ending 2026-01-06 under the ADR's three-clause rule (clause 3:
+  within-symbol composite IC on 4h ≥ −0.05). The size flag and queue auto-approval
+  remain off; the fee schedule is untouched.
+
+- **Volatility admission floor (`NBX_MIN_ATR_PCT`, default off):** a quiet market
+  cannot carry its round-trip cost. Live bucketing over the shipped journal put the
+  USDT arm at net **+0.20R** (n=942) and the IRT arm at **+0.09R** (n=2375) for
+  signals with ATR ≥ 1.5%, against net **−0.47R to −1.35R** for ATR < 0.5%. The new
+  floor applies that cut at every admission path — queue `describe`, `auto_tick`,
+  and the auto-approve candidate filter — as a separate `atr-low` reason, so a
+  rejected row records exactly why. The floor is **0.0 by default (off)**; a value
+  is a per-installation trading decision, and a non-parsable/non-finite ATR% fails
+  closed (it is an unknown, never a pass). The same threshold is the documented
+  starting point for the 1h/4h + minimum-ATR% evaluation axis.
+
+- **Auto-approve places a limit at the plan entry, not a market walk:** the
+  auto-approve order body now carries `limit_price = plan.entry` and the paper
+  broker accepts that server-generated field. A caller-supplied `price`/`qty` is
+  still refused as a replay vector (the queue context owns sizing); the server
+  field is not, because the plan's `signal_key` binds it to the current signal.
+  Non-fill risk is the accepted trade, to be audited as no-cross / partial fill.
+  Used with `NBX_EXEC_SIZE_TO_RR=1` so one risk unit sizes one order.
+
+- **Clean-start ledger epoch:** `PaperBroker.start_ledger_epoch()` re-bases
+  `start_equity` to the real balance, zeroes the peak/drawdown, and records a
+  `ledger-reset` order event carrying the old start and a reason. `ledger_epoch`
+  is persisted and survives restart, so a ledger whose `cash` and `start_equity`
+  had drifted apart (the live book carried a −16,920.65 unexplained gap) can be
+  re-based at real equity with the history kept as context instead of being
+  silently erased. `scripts/paper_state_summary.py` reports the epoch.
+
 ## 3.3.5
 
 This release **includes 3.3.4, which was never deployed on its own** — the
