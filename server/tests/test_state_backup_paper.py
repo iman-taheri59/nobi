@@ -16,6 +16,7 @@ import json
 import sqlite3
 import sys
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -133,28 +134,26 @@ def test_the_daily_status_says_whether_the_account_was_included(tmp_path, monkey
     assert sb.read_status(out2)["paper_state"]["present"] is False
 
 
-def test_health_turns_a_missing_account_into_a_sentence():
+def test_health_turns_a_missing_account_into_a_sentence(tmp_path):
     """/api/health passes the block through; the gap must not be an empty field."""
     from backup_state import read
 
+    # Pin the clock: a relative "now" makes a fixed `at` turn stale 36 h later
+    # and the test fail on every machine that keeps running past the day it was
+    # written. The staleness boundary itself is tested separately.
+    now = datetime(2026, 12, 29, 5, 0, tzinfo=UTC)
     payload = {"at": "2026-12-29T04:30:00+00:00", "ok": True, "archive": "x.zip",
                "verified": True, "paper_state": {"present": False, "bytes": None}}
-    path = Path(__file__).with_name("_backup_state_tmp.json")
+    path = tmp_path / "_backup_state_tmp.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    try:
-        block = read(path=path)
-    finally:
-        path.unlink()
+    block = read(now=now, path=path)
     assert block["state"] == "ok"          # the run did happen, and did work
     assert block["paper_state"] == {"present": False, "bytes": None}
     assert "paper account" in block["detail"]
 
     payload["paper_state"] = {"present": True, "bytes": 4_096}
     path.write_text(json.dumps(payload), encoding="utf-8")
-    try:
-        block = read(path=path)
-    finally:
-        path.unlink()
+    block = read(now=now, path=path)
     assert "detail" not in block or "paper account" not in block["detail"]
 
 
